@@ -173,6 +173,7 @@ class Database:
                                    isolation_level=None, timeout=30)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA cache_size=-1024")  # 1 MB: the lists read the newest rows, mostly from the OS cache
             self._local.reader = conn
             with self._readers_lock:  # not self._lock: that one is held for the whole of a write
                 self._readers.append(conn)

@@ -52,7 +52,7 @@ CARD_PAD = SHADOW + 12  # pass as padding= to a Card.TFrame
 # restored or resized (an 8 px heading image tiled ~300 times per column heading). Big sources
 # keep that to a handful; they are drawn once per mode and cached. Each element still asks for the
 # old small size (width/height), so widgets size exactly as before.
-CARD_IMAGE = 200
+CARD_IMAGE = 240
 TILE_W = 160
 
 _state: dict = {"mode": "light", "images": {}, "created": set(), "callbacks": []}
@@ -120,9 +120,13 @@ def _rgba(hex_color: str, alpha: float) -> tuple[int, int, int, int]:
 
 def _rounded(fill: str, outline: str | None, radius: int, size: tuple[int, int], under: str, shadow: int = 0,
              shadow_color: str = "#000000", shadow_alpha: float = 0.0, sheen: str | None = None,
-             sheen_alpha: float = 0.0, scale: int = 3):
+             sheen_alpha: float = 0.0, scale: int = 3, grow_to: tuple[int, int] | None = None, keep: int = 0):
     """A rounded rectangle (optionally with a soft drop shadow and a top highlight), antialiased and
-    drawn over ``under`` (the colour of what it sits on), so no corner pixels are left transparent."""
+    drawn over ``under`` (the colour of what it sits on), so no corner pixels are left transparent.
+
+    ``grow_to``: draw at ``size`` and then widen to this size by stretching the bands between the
+    ``keep`` px borders (they are uniform along their length, so this is exact). Cheaper than drawing
+    and blurring a big image, and the result tiles far less often in Tk."""
     from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
     w, h = size
@@ -145,7 +149,30 @@ def _rounded(fill: str, outline: str | None, radius: int, size: tuple[int, int],
         d.line((S + R, S + scale, W - S - 1 - R, S + scale), fill=_rgba(sheen, sheen_alpha), width=scale)
     img = Image.alpha_composite(img, card)
     # Fully opaque (drawn over ``under``), so drop the alpha channel: Tk can copy it instead of blending
-    return ImageTk.PhotoImage(img.resize((w, h), Image.LANCZOS).convert("RGB"))
+    out = img.resize((w, h), Image.LANCZOS).convert("RGB")
+    if grow_to:
+        out = _grow(out, grow_to, keep)
+    return ImageTk.PhotoImage(out)
+
+
+def _grow(img, size: tuple[int, int], keep: int):
+    """Nine-slice ``img`` up to ``size``: corners as they are, edges and middle stretched."""
+    from PIL import Image
+
+    w, h = img.size
+    W, H = max(size[0], w), max(size[1], h)
+    k = keep
+    out = Image.new(img.mode, (W, H))
+    xs = ((0, k, 0, k), (k, w - k, k, W - k), (w - k, w, W - k, W))  # (src x0, x1, dst x0, x1)
+    ys = ((0, k, 0, k), (k, h - k, k, H - k), (h - k, h, H - k, H))
+    for sx0, sx1, dx0, dx1 in xs:
+        for sy0, sy1, dy0, dy1 in ys:
+            if sx1 > sx0 and sy1 > sy0 and dx1 > dx0 and dy1 > dy0:
+                part = img.crop((sx0, sy0, sx1, sy1))
+                if part.size != (dx1 - dx0, dy1 - dy0):
+                    part = part.resize((dx1 - dx0, dy1 - dy0), Image.NEAREST)
+                out.paste(part, (dx0, dy0))
+    return out
 
 
 def _heading(fill: str, line: str, size: tuple[int, int] = (8, 8)):
@@ -259,8 +286,8 @@ def apply(root: tk.Tk, requested: str = "system") -> str:
     # Cards
     # Tk tiles (doesn't stretch) the edges of an image element, so the corners must sit well inside
     # the border: a big image with a generous border keeps the soft shadow from repeating
-    card = _keep("card", lambda: _rounded(p["surface"], p["border"], RADIUS, (CARD_IMAGE, CARD_IMAGE), p["bg"],
-                                          shadow=SHADOW,
+    card = _keep("card", lambda: _rounded(p["surface"], p["border"], RADIUS, (96, 96), p["bg"], shadow=SHADOW,
+                                          grow_to=(CARD_IMAGE, CARD_IMAGE), keep=SHADOW + RADIUS + 12,
                                           shadow_color=p["shadow"], shadow_alpha=0.10 if mode() == "light" else 0.30))
     el = _element(style, "Card.bg", [card], border=SHADOW + RADIUS + 12, width=96, height=96)
     style.layout("Card.TFrame", [(el, {"sticky": "nsew"})])
@@ -296,9 +323,12 @@ def apply(root: tk.Tk, requested: str = "system") -> str:
     style.configure("Sidebar.TLabel", background=p["sidebar"], foreground=p["text"])
     style.configure("SidebarHint.TLabel", background=p["sidebar"], foreground=p["muted"], font=FONTS["small"])
     style.configure("Brand.TLabel", background=p["sidebar"], foreground=p["text"], font=FONTS["brand"])
-    nav_normal = _keep("nav0", lambda: _rounded(p["sidebar"], None, 9, (TILE_W, 48), p["sidebar"]))
-    nav_hover = _keep("nav1", lambda: _rounded(p["hover"], None, 9, (TILE_W, 48), p["sidebar"]))
-    nav_sel = _keep("nav2", lambda: _rounded(p["accent_soft"], None, 9, (TILE_W, 48), p["sidebar"]))
+    nav_normal = _keep("nav0", lambda: _rounded(p["sidebar"], None, 9, (40, 36), p["sidebar"],
+                                                      grow_to=(TILE_W, 48), keep=10))
+    nav_hover = _keep("nav1", lambda: _rounded(p["hover"], None, 9, (40, 36), p["sidebar"],
+                                                      grow_to=(TILE_W, 48), keep=10))
+    nav_sel = _keep("nav2", lambda: _rounded(p["accent_soft"], None, 9, (40, 36), p["sidebar"],
+                                                      grow_to=(TILE_W, 48), keep=10))
     el = _element(style, "Nav.bg", [nav_normal, ("selected", nav_sel), ("active", nav_hover)], border=10, width=40, height=36)
     style.layout("Nav.TButton", [(el, {"sticky": "nsew", "children": [
         ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "w"})]})]})])
@@ -311,7 +341,8 @@ def apply(root: tk.Tk, requested: str = "system") -> str:
                          ("PillDanger", p["danger_soft"], p["danger"]), ("PillNeutral", p["neutral_soft"], p["muted"]),
                          ("PillAccent", p["accent_soft"], p["text"])):
         for prefix, under in (("", p["sidebar"]), ("Card", p["surface"])):
-            img = _keep(prefix + name, lambda bg=bg, under=under: _rounded(bg, None, 10, (TILE_W, 40), under))
+            img = _keep(prefix + name, lambda bg=bg, under=under: _rounded(bg, None, 10, (28, 22), under,
+                                                                           grow_to=(TILE_W, 40), keep=10))
             el = _element(style, f"{prefix}{name}.bg", [img], border=10, width=28, height=22)
             style.layout(f"{prefix}{name}.TLabel", [(el, {"sticky": "nsew", "children": [
                 ("Label.padding", {"sticky": "nsew", "children": [("Label.label", {"sticky": "nsew"})]})]})])
