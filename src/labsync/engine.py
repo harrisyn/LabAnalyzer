@@ -18,6 +18,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import copy
+import dataclasses
 import logging
 import queue
 import threading
@@ -410,14 +411,15 @@ class Engine:
         self._publish("message", {"device_id": msg.device_id, "direction": "out"})
 
     def _status_changed(self, status: DeviceStatus) -> None:
-        self._publish("device", copy.copy(status))
+        # its own copy of the peer list: the GUI reads it on another thread while sessions come and go
+        self._publish("device", dataclasses.replace(status, peers=list(status.peers)))
 
     def _delivery_updated(self, dest_id: str) -> None:
         self._publish("delivery", dest_id)
 
     # ------------------------------------------------------------------ API for the GUI / CLI
     def device_statuses(self) -> dict[str, DeviceStatus]:
-        return {k: copy.copy(r.status) for k, r in self.runners.items()}
+        return {k: dataclasses.replace(r.status, peers=list(r.status.peers)) for k, r in self.runners.items()}
 
     def destination_status(self) -> dict[str, dict[str, Any]]:
         stats = self.db.outbox_stats()

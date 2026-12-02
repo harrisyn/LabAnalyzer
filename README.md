@@ -13,7 +13,10 @@ It runs as a desktop app on Windows and macOS (and headless on any OS).
 ## What it does
 
 - **Instruments**: one connection per analyzer, as a TCP server (analyzer connects in), a TCP client
-  (LabSync dials the analyzer) or a serial port. Each connection gets its own protocol session.
+  (LabSync dials the analyzer) or a serial port. Each connection gets its own protocol session. The
+  Instruments page shows them as a grid of cards (the port each one listens on, the devices connected
+  to it right now, its state and counts, with Edit, Pause, Reconnect and Results on each card) or as a
+  list; the imaging node gets a card too when it is on.
 - **Protocols**
   - ASTM E1381 / LIS01-A2 link layer with checksums, ETB continuation frames, frame-number checks,
     NAK/retransmit, timeouts and line contention, plus E1394 / LIS2-A2 records (H, P, O, R, C, Q, M, L).

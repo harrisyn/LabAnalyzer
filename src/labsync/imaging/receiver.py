@@ -75,6 +75,10 @@ class Receiver:
         self.listening_on: tuple | None = None
         self.last_received_at: float | None = None
         self.last_refused: str | None = None
+        # devices connected right now (one entry per open association) and every device seen since start
+        self._conn_lock = threading.Lock()  # separate from _lock: stopping aborts associations, which call back
+        self._connected: dict[int, dict] = {}
+        self._seen: dict[str, dict] = {}
 
     # ── who may send ──────────────────────────────────────────────────────
 
@@ -187,6 +191,31 @@ class Receiver:
             logger.exception("C-STORE failed")
             return STATUS_OUT_OF_RESOURCES
 
+    # ── who is connected ──────────────────────────────────────────────────
+
+    def _on_accepted(self, event) -> None:
+        requestor = event.assoc.requestor
+        ae_title = str(requestor.ae_title or "").strip()
+        ip = str(requestor.address or "")
+        now = time.time()
+        with self._conn_lock:
+            self._connected[id(event.assoc)] = {"ae_title": ae_title, "ip": ip, "port": requestor.port, "since": now}
+            key = f"{ae_title}@{ip}"
+            if key not in self._seen and len(self._seen) >= 200:
+                self._seen.pop(min(self._seen, key=lambda k: self._seen[k]["last"]))
+            self._seen[key] = {"ae_title": ae_title, "ip": ip, "last": now}
+
+    def _on_closed(self, event) -> None:
+        with self._conn_lock:
+            self._connected.pop(id(event.assoc), None)
+
+    def connections(self) -> dict:
+        """Devices connected right now and the devices that sent since start-up (newest first)."""
+        with self._conn_lock:
+            connected = sorted(self._connected.values(), key=lambda c: c["since"])
+            seen = sorted(self._seen.values(), key=lambda c: c["last"], reverse=True)
+        return {"connected": [dict(c) for c in connected], "seen": [dict(c) for c in seen]}
+
     def _on_echo(self, event) -> int:
         logger.info("C-ECHO from %s@%s", str(event.assoc.requestor.ae_title).strip(), event.assoc.requestor.address)
         return STATUS_SUCCESS
@@ -216,6 +245,10 @@ class Receiver:
                         (evt.EVT_REQUESTED, self._on_request),
                         (evt.EVT_C_STORE, self._on_store),
                         (evt.EVT_C_ECHO, self._on_echo),
+                        (evt.EVT_ACCEPTED, self._on_accepted),
+                        (evt.EVT_RELEASED, self._on_closed),
+                        (evt.EVT_ABORTED, self._on_closed),
+                        (evt.EVT_CONN_CLOSE, self._on_closed),
                     ],
                     server_class=ExclusiveAssociationServer,
                 )
@@ -239,6 +272,8 @@ class Receiver:
                 pass
             self._server = None
             self.listening_on = None
+            with self._conn_lock:
+                self._connected.clear()
 
     def stop(self) -> None:
         with self._lock:
