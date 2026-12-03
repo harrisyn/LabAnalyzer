@@ -241,4 +241,5 @@ class ImagingService:
             "counts": self.store.counts(),
             "destinations": self.forwarder.status(),
             "allowed_nodes": self.receiver.allowed_nodes(),
+            **self.receiver.connections(),
         }

@@ -14,8 +14,10 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import webbrowser
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -29,6 +31,7 @@ from ..storage.db import Database
 from ..transport.runner import DeviceStatus
 from . import theme
 from .common import PAD, local_ts, make_tree, replace_rows
+from .device_grid import DeviceGrid
 from .dialogs import DestinationDialog, DeviceDialog, ImagingDialog, SettingsDialog
 from .tray import Tray
 from .viewers import RawMessageWindow, ReportWindow
@@ -66,7 +69,14 @@ class MainWindow:
         self.cfg = mgr.snapshot()
         self.statuses: dict[str, DeviceStatus] = {}
         self.quitting = False
-        self._dirty = {"results": True, "delivery": True, "messages": True, "imaging": True}
+        self._dirty = {"results": True, "delivery": True, "messages": True, "imaging": True, "devices": True}
+        self._shown = True  # False while minimised or hidden in the tray: nothing is redrawn then
+        self._last_imaging = 0.0
+        self._last_devices = 0.0
+        self._links_sig: object = None
+        self._engine_sig: object = None
+        self._kpi_text: dict[str, tuple] = {}
+        self._log_backlog: deque[tuple[str, str]] = deque(maxlen=4000)
         self.pages: dict[str, ttk.Frame] = {}
         self.nav: dict[str, ttk.Button] = {}
         self.current = "Instruments"
@@ -293,15 +303,30 @@ class MainWindow:
 
     def _build_devices(self) -> None:
         actions, card = self._page("Instruments", PAGES[0][2])
+        self.b_view = ttk.Button(actions, command=self.toggle_device_view, takefocus=False)
+        self.b_view.pack(side="left", padx=(4, 0))
+        ttk.Separator(actions, orient="vertical").pack(side="left", fill="y", padx=PAD // 2, pady=4)
         self._actions(actions, [("Add instrument", self.add_device), ("Edit", self.edit_device),
-                                ("Remove", self.remove_device), ("|", None), ("Enable / disable", self.toggle_device),
-                                ("Reconnect", self.restart_device)])
+                                ("Remove", self.remove_device)])
+        # Each card has its own Pause and Reconnect, so these two only show in the list view
+        self.dev_list_actions = ttk.Frame(actions)
+        self._actions(self.dev_list_actions, [("|", None), ("Enable / disable", self.toggle_device),
+                                              ("Reconnect", self.restart_device)])
+        self.dev_card = card
+        self.grid_view = DeviceGrid(
+            self.pages["Instruments"], on_select=self._select_device, on_edit=self.edit_device,
+            on_toggle=self.toggle_device, on_reconnect=self.restart_device, on_results=self.show_device_results,
+            on_imaging_settings=self.edit_imaging, on_open_imaging=lambda: self.select_page("Imaging"),
+            empty_text="No instruments yet. Click 'Add instrument', pick the analyzer model and how it is "
+                       "connected (network or serial).")
         holder = self._holder(card)
         self.t_dev = make_tree(holder, [
             ("name", "Name", 220), ("model", "Instrument", 220), ("protocol", "Protocol", 80), ("link", "Link", 170),
             ("state", "Status", 150), ("peer", "Connected from / detail", 200), ("last", "Last message", 140),
             ("msgs", "Messages", 80), ("errors", "Errors", 60)], selectmode="browse")
         self.t_dev.bind("<Double-1>", lambda e: self.edit_device())
+        self.t_dev.bind("<<TreeviewSelect>>", lambda e: self.grid_view.select(self._selected(self.t_dev)))
+        self._apply_device_view()
         self.l_empty_dev = ttk.Label(card, style="CardHint.TLabel",
                                      text="No instruments yet. Click 'Add instrument', pick the analyzer model and how it is "
                                           "connected (network or serial).")
@@ -426,23 +451,50 @@ class MainWindow:
                     self._update_engine_button()
                 elif kind == "plugin":
                     self._update_links()
-                    self._dirty["imaging"] = True
+                    self._dirty["imaging"] = self._dirty["devices"] = True
                 elif kind == "imaging":
-                    self._dirty["imaging"] = True
+                    self._dirty["imaging"] = self._dirty["devices"] = True
         except Exception:
             pass
+        shown = self._is_shown()
         if changed_devices:
+            self._dirty["devices"] = True
+        if shown and not self._shown:
+            self._on_restored()
+        self._shown = shown
+        if shown and self._dirty["devices"]:
             self.refresh_devices()
-        self._drain_log()
+        self._drain_log(shown)
         if not self.quitting:
-            self.root.after(250, self._poll_events)
+            # While hidden only the engine's queues are emptied, less often
+            self.root.after(250 if shown else 1000, self._poll_events)
 
-    def _periodic(self) -> None:
+    def _is_shown(self) -> bool:
+        try:
+            return self.root.state() not in ("withdrawn", "iconic")
+        except tk.TclError:
+            return False
+
+    def _on_restored(self) -> None:
+        """Back from the tray or the taskbar: catch up once with what changed while hidden."""
+        self._flush_log_backlog()
+        self.root.after_idle(self._catch_up)
+
+    def _catch_up(self) -> None:
         try:
             self._update_kpis()
+            self._dirty["imaging"] = True
             self._refresh_current()
         except Exception:
             log.exception("GUI refresh failed")
+
+    def _periodic(self) -> None:
+        if self._is_shown():
+            try:
+                self._update_kpis()
+                self._refresh_current()
+            except Exception:
+                log.exception("GUI refresh failed")
         if not self.quitting:
             self.root.after(2000, self._periodic)
 
@@ -454,45 +506,76 @@ class MainWindow:
             self.refresh_delivery()
         elif tab == "Messages" and self._dirty["messages"]:
             self.refresh_messages()
-        elif tab == "Imaging":
-            self.refresh_imaging()  # queue states change on their own (retries, holds), so always refresh
+        elif tab == "Imaging" and (self._dirty["imaging"] or time.monotonic() - self._last_imaging > 10):
+            # queue states also change on their own (retries, holds), so refresh now and then anyway
+            self.refresh_imaging()
+        elif tab == "Instruments" and (self._dirty["devices"] or (
+                (self.cfg.get("imaging") or {}).get("enabled") and time.monotonic() - self._last_devices > 5)):
+            self.refresh_devices()  # the imaging card's "sending now" changes without an event
 
-    def _drain_log(self) -> None:
+    def _drain_log(self, shown: bool = True) -> None:
         feed = log_feed()
         if feed is None:
             return
         levels = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
         minimum = levels.get(self.v_loglevel.get(), 20)
-        added = False
-        for _ in range(300):
+        batch: list[str] = []
+        for _ in range(300 if shown else 5000):
             try:
                 rec = feed.queue.get_nowait()
             except Exception:
                 break
             if rec.levelno < minimum:
                 continue
-            self.t_log.insert("end", feed.format(rec) + "\n", rec.levelname)
-            added = True
-        if added:
-            lines = int(self.t_log.index("end-1c").split(".")[0])
-            if lines > 5000:
-                self.t_log.delete("1.0", f"{lines - 4000}.0")
-            if self.v_follow.get():
-                self.t_log.see("end")
+            line = feed.format(rec) + "\n"
+            if shown:
+                batch += [line, rec.levelname]
+            else:
+                # Hidden: keep the newest lines in memory (bounded) and show them on restore
+                self._log_backlog.append((line, rec.levelname))
+        if batch:
+            self._append_log(batch)
 
-    def _update_engine_button(self) -> None:
+    def _flush_log_backlog(self) -> None:
+        if self._log_backlog:
+            batch = [x for pair in self._log_backlog for x in pair]
+            self._log_backlog.clear()
+            self._append_log(batch)
+
+    def _append_log(self, batch: list[str]) -> None:
+        """``batch`` is text, tag, text, tag…: one Tk call however many lines."""
+        self.t_log.insert("end", *batch)
+        lines = int(self.t_log.index("end-1c").split(".")[0])
+        if lines > 5000:
+            self.t_log.delete("1.0", f"{lines - 4000}.0")
+        if self.v_follow.get():
+            self.t_log.see("end")
+
+    def _update_engine_button(self, force: bool = False) -> None:
         running = self.engine.running
+        sig = (running, theme.mode())
+        if sig != self._engine_sig or force:
+            self._engine_sig = sig
+            self._set_engine_button(running)
+        self._update_links()
+
+    def _set_engine_button(self, running: bool) -> None:
         self.b_engine.configure(text="Stop receiving" if running else "Start receiving",
                                 style="TButton" if running else "Accent.TButton")
         self.l_receiving.configure(text="●  Receiving" if running else "●  Stopped",
                                    style="PillOk.TLabel" if running else "PillWarn.TLabel")
-        self._update_links()
 
     def _update_links(self) -> None:
-        """One chip per enabled integration in the sidebar; nothing when none is on."""
+        """One chip per enabled integration in the sidebar; nothing when none is on.
+        Rebuilt only when something on them changed (this runs every couple of seconds)."""
+        states = sorted(self.engine.link_states().items())
+        sig = [(pid, name, st.ok, st.text) for pid, (name, st) in states]
+        if sig == self._links_sig:
+            return
+        self._links_sig = sig
         for w in self.side_links.winfo_children():
             w.destroy()
-        for _pid, (name, st) in sorted(self.engine.link_states().items()):
+        for _pid, (name, st) in states:
             if st.ok:
                 style, text = "PillOk.TLabel", f"{name}: {st.text or 'connected'}"
             elif st.ok is False:
@@ -505,26 +588,149 @@ class MainWindow:
                 ttk.Label(self.side_links, text=st.text, style="SidebarHint.TLabel", wraplength=190,
                           justify="left").pack(anchor="w", pady=(0, 4))
 
+    def _kpi(self, key: str, text: str, **kw: Any) -> None:
+        value = (text, tuple(sorted(kw.items())))
+        if self._kpi_text.get(key) != value:
+            self._kpi_text[key] = value
+            self.kpis[key].configure(text=text, **kw)
+
     def _update_kpis(self) -> None:
         devices = [d for d in self.cfg.get("devices", []) if d.get("enabled", True)]
         online = sum(1 for d in devices if self.statuses.get(d["id"], DeviceStatus(d["id"])).state == "connected")
-        self.kpis["connected"].configure(text=f"{online}/{len(devices)}")
-        self.kpis["today"].configure(text=str(self.db.counts_today()["results"]))
+        self._kpi("connected", f"{online}/{len(devices)}")
+        self._kpi("today", str(self.db.counts_today()["results"]))
         stats = self.db.outbox_stats()
         known = {d["id"] for d in self.cfg.get("destinations", [])}
         pending = sum(v.get("pending", 0) for k, v in stats.items() if k in known)
         failed = sum(v.get("failed", 0) for k, v in stats.items() if k in known)
-        self.kpis["pending"].configure(text=str(pending))
-        self.kpis["failed"].configure(text=str(failed), foreground=theme.color("danger") if failed else theme.color("text"))
+        self._kpi("pending", str(pending))
+        self._kpi("failed", str(failed), foreground=theme.color("danger") if failed else theme.color("text"))
         status = self.engine.imaging_status() if (self.cfg.get("imaging") or {}).get("enabled") else None
         if status is not None:
             totals = status["counts"]["totals"]
-            self.kpis["images"].configure(text=str(totals["pending"] + totals["sending"] + totals["held"]))
+            self._kpi("images", str(totals["pending"] + totals["sending"] + totals["held"]))
         else:
-            self.kpis["images"].configure(text="off")
+            self._kpi("images", "off")
         self._update_engine_button()
 
+    def _device_view(self) -> str:
+        return "list" if self.cfg.get("instruments_view") == "list" else "grid"
+
+    def _apply_device_view(self) -> None:
+        grid = self._device_view() == "grid"
+        if grid:
+            self.dev_card.pack_forget()
+            self.dev_list_actions.pack_forget()
+            self.grid_view.pack(fill="both", expand=True)
+        else:
+            self.grid_view.pack_forget()
+            self.dev_card.pack(fill="both", expand=True)
+            self.dev_list_actions.pack(side="left")
+        self.b_view.configure(text="List view" if grid else "Grid view")
+
+    def toggle_device_view(self) -> None:
+        cfg = copy.deepcopy(self.cfg)
+        cfg["instruments_view"] = "list" if self._device_view() == "grid" else "grid"
+        try:
+            self.mgr.save(cfg)
+        except OSError:
+            pass
+        self.cfg = self.mgr.snapshot()
+        self._apply_device_view()
+        self.refresh_devices()
+
+    def _select_device(self, key: str) -> None:
+        if self.t_dev.exists(key):
+            self.t_dev.selection_set(key)
+            self.t_dev.see(key)
+
+    def show_device_results(self, device_id: str) -> None:
+        """Results page, filtered to this instrument."""
+        self.v_rdev.set(self._device_name(device_id))
+        self.select_page("Results")
+        self.refresh_results()
+
+    def _device_tiles(self) -> list:
+        from .device_grid import Tile
+
+        tiles = []
+        for d in self.cfg.get("devices", []):
+            p = find_profile(d.get("profile", ""))
+            t = d.get("transport") or {}
+            st = self.statuses.get(d["id"])
+            enabled = d.get("enabled", True)
+            kind = t.get("type", "tcp_server")
+            if kind == "serial":
+                endpoint = f"Serial port {t.get('port')}"
+                hint = f"{t.get('baudrate', 9600)} baud"
+                peers_title, empty = "Connected device", "Port not open"
+            elif kind == "tcp_client":
+                endpoint = f"Connects to {t.get('host')}:{t.get('port')}"
+                hint = "LabSync dials the analyzer"
+                peers_title, empty = "Connected to", "Not connected"
+            else:
+                endpoint = f"Listening on port {t.get('port')}"
+                host = t.get("host") or "0.0.0.0"
+                hint = "All network adapters" if host in ("0.0.0.0", "::", "") else f"Address {host}"
+                allowed = [a for a in t.get("allowed_peers") or [] if str(a).strip()]
+                if allowed:
+                    hint += f" · only {', '.join(allowed[:3])}" + ("…" if len(allowed) > 3 else "")
+                peers_title, empty = "Connected devices", "No analyzer connected"
+            state = st.state if st else "stopped"
+            if not enabled:
+                label, tone = "Paused", "neutral"
+            else:
+                label = STATE_LABELS.get(state, state)
+                tone = {"connected": "ok", "error": "danger", "listening": "neutral", "connecting": "warn",
+                        "starting": "neutral"}.get(state, "warn")
+            peers = list(st.peers) if st and enabled else []
+            if kind == "serial" and st and state == "connected" and not peers:
+                peers = [str(t.get("port"))]
+            stats = []
+            if st and st.last_message_at:
+                stats += [f"Last message {local_ts(st.last_message_at, with_seconds=False)}",
+                          f"{st.messages:,} since start"]
+            elif enabled:
+                stats.append("No messages since start")
+            if st and st.errors:
+                stats.append(f"{st.errors:,} error(s)")
+            protocol = (d.get("options") or {}).get("protocol") or (p.protocol if p else "?")
+            tiles.append(Tile(
+                key=d["id"], kind="device", title=d.get("name") or d["id"],
+                subtitle=f"{p.label if p else d.get('profile')} · {protocol.upper()}", state=label, tone=tone,
+                endpoint=endpoint, endpoint_hint=hint, peers_title=peers_title, peers=peers, peers_empty=empty,
+                stats=" · ".join(stats), problem=(st.detail if st and state == "error" else ""), enabled=enabled))
+        img_cfg = self.cfg.get("imaging") or {}
+        if img_cfg.get("enabled"):
+            status = self.engine.imaging_status()
+            if status is not None:
+                if status["error"]:
+                    label, tone = "Error", "danger"
+                elif status["running"] and status["listening_on"]:
+                    label, tone = ("Receiving", "ok") if status.get("connected") else ("Waiting for images", "neutral")
+                else:
+                    label, tone = "Stopped", "warn"
+                nodes = status["allowed_nodes"]
+                peers = [f"{c['ae_title'] or '?'}  {c['ip']}" for c in status.get("connected", [])]
+                seen = status.get("seen", [])
+                stats = [f"{status['counts']['received_24h']:,} image(s) in 24 h"]
+                if seen:
+                    stats.append(f"last from {seen[0]['ae_title'] or seen[0]['ip']}")
+                hint = f"AE title {img_cfg.get('ae_title')} · " + (
+                    "accepts any device" if img_cfg.get("accept_unknown_nodes") else f"{len(nodes)} device(s) allowed")
+                tiles.append(Tile(
+                    key="__imaging__", kind="imaging", title="Imaging (DICOM)",
+                    subtitle="CT, MRI, X-ray and ultrasound devices", state=label, tone=tone,
+                    endpoint=f"Listening on port {img_cfg.get('port')}", endpoint_hint=hint,
+                    peers_title="Sending now", peers=peers, peers_empty="No device sending right now",
+                    stats=" · ".join(stats), problem=status["error"] or ""))
+        return tiles
+
     def refresh_devices(self) -> None:
+        self._dirty["devices"] = False
+        self._last_devices = time.monotonic()
+        if self._device_view() == "grid":
+            self.grid_view.show(self._device_tiles())
         rows = []
         for d in self.cfg.get("devices", []):
             p = find_profile(d.get("profile", ""))
@@ -628,6 +834,7 @@ class MainWindow:
 
     def refresh_imaging(self) -> None:
         self._dirty["imaging"] = False
+        self._last_imaging = time.monotonic()
         img_cfg = self.cfg.get("imaging") or {}
         status = self.engine.imaging_status()
         if not img_cfg.get("enabled") or status is None or not status["running"]:
@@ -743,8 +950,8 @@ class MainWindow:
             cfg["devices"].append(dlg.result)
             self._commit(cfg)
 
-    def edit_device(self) -> None:
-        did = self._selected(self.t_dev)
+    def edit_device(self, did: str | None = None) -> None:
+        did = did or self._selected(self.t_dev)
         if not did:
             return
         cfg = copy.deepcopy(self.cfg)
@@ -755,8 +962,8 @@ class MainWindow:
             cfg["devices"][idx] = dlg.result
             self._commit(cfg)
 
-    def remove_device(self) -> None:
-        did = self._selected(self.t_dev)
+    def remove_device(self, did: str | None = None) -> None:
+        did = did or self._selected(self.t_dev)
         if not did:
             return
         name = self._device_name(did)
@@ -769,8 +976,8 @@ class MainWindow:
             dest["devices"] = [x for x in dest.get("devices", []) if x != did]
         self._commit(cfg)
 
-    def toggle_device(self) -> None:
-        did = self._selected(self.t_dev)
+    def toggle_device(self, did: str | None = None) -> None:
+        did = did or self._selected(self.t_dev)
         if not did:
             return
         cfg = copy.deepcopy(self.cfg)
@@ -779,8 +986,8 @@ class MainWindow:
                 d["enabled"] = not d.get("enabled", True)
         self._commit(cfg)
 
-    def restart_device(self) -> None:
-        did = self._selected(self.t_dev)
+    def restart_device(self, did: str | None = None) -> None:
+        did = did or self._selected(self.t_dev)
         if did:
             self.engine.call(self.engine.restart_device(did))
 

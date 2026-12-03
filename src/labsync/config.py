@@ -51,6 +51,7 @@ def default_config() -> dict[str, Any]:
         "log_level": "INFO",
         "retention_days": 0,
         "theme": "system",
+        "instruments_view": "grid",  # Instruments page: "grid" (cards) or "list"
         "devices": [],
         "destinations": [],
         "orders": {"provider": "none", "url": "", "timeout": 10, "auth": {"method": "none"}},

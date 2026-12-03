@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS deliveries (
     PRIMARY KEY (instance_id, destination)
 );
 CREATE INDEX IF NOT EXISTS ix_deliveries_due ON deliveries (destination, state, next_attempt_at);
+-- the status counters read every few seconds: only rows still in flight / files still on disk
+CREATE INDEX IF NOT EXISTS ix_deliveries_open ON deliveries (destination, state) WHERE state != 'done';
+CREATE INDEX IF NOT EXISTS ix_instances_on_disk ON instances (file_deleted, size) WHERE file_deleted = 0;
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -265,38 +268,60 @@ class Store:
                 "files_on_disk": on_disk[0], "bytes_on_disk": on_disk[1]}
 
     def recent_studies(self, limit: int = 50, problems_only: bool = False) -> list[dict]:
-        having = "HAVING SUM(d.state IN ('held','failed')) > 0" if problems_only else ""
+        """The latest studies (newest image first) with per-destination delivery counts.
+
+        Three indexed queries whatever the size of the queue: walk instances newest first (received
+        index) until ``limit`` studies are seen, then aggregate just those studies. The window
+        calls this every few seconds, so it must not scan or group the whole table.
+        """
         with self.connect() as db:
-            studies = db.execute(
-                f"""SELECT i.study_instance_uid, MAX(i.patient_name) AS patient_name, MAX(i.patient_id) AS patient_id,
-                           MAX(i.accession_number) AS accession_number, MAX(i.modality) AS modality,
-                           MAX(i.study_description) AS study_description, MAX(i.calling_ae) AS calling_ae,
-                           MIN(i.received_at) AS first_received, MAX(i.received_at) AS last_received,
-                           COUNT(DISTINCT i.id) AS instances
-                    FROM instances i JOIN deliveries d ON d.instance_id = i.id
-                    WHERE i.superseded = 0
-                    GROUP BY i.study_instance_uid {having}
-                    ORDER BY last_received DESC LIMIT ?""",
-                (limit,),
-            ).fetchall()
-            result = []
-            for s in studies:
-                states = db.execute(
-                    """SELECT d.destination, d.state, COUNT(*) AS n, MAX(d.last_error) AS last_error,
-                              MAX(d.last_outcome) AS last_outcome
-                       FROM deliveries d JOIN instances i ON i.id = d.instance_id
-                       WHERE i.study_instance_uid IS ? AND i.superseded = 0
-                       GROUP BY d.destination, d.state""",
-                    (s["study_instance_uid"],),
-                ).fetchall()
-                dests: dict = {}
-                for st in states:
-                    entry = dests.setdefault(st["destination"], {"counts": {}, "last_error": None})
-                    entry["counts"][st["state"]] = st["n"]
-                    if st["state"] != "done" and st["last_error"]:
-                        entry["last_error"] = st["last_error"]
-                result.append({**dict(s), "destinations": dests})
-            return result
+            uids: list = []
+            seen: set = set()
+            if problems_only:
+                cur = db.execute(
+                    """SELECT i.study_instance_uid FROM instances i JOIN deliveries d ON d.instance_id = i.id
+                       WHERE i.superseded = 0 AND d.state IN ('held', 'failed') ORDER BY i.received_at DESC""")
+            else:
+                cur = db.execute(
+                    """SELECT i.study_instance_uid FROM instances i
+                       WHERE i.superseded = 0 AND EXISTS (SELECT 1 FROM deliveries d WHERE d.instance_id = i.id)
+                       ORDER BY i.received_at DESC""")
+            for (uid,) in cur:
+                if uid not in seen:
+                    seen.add(uid)
+                    uids.append(uid)
+                    if len(uids) >= limit:
+                        break
+            cur.close()
+            if not uids:
+                return []
+            named = [u for u in uids if u is not None]
+            marks = ",".join("?" * len(named)) or "NULL"
+            match = f"(i.study_instance_uid IN ({marks})" + (" OR i.study_instance_uid IS NULL)" if None in seen
+                                                            else ")")
+            studies = {
+                r["study_instance_uid"]: r for r in db.execute(
+                    f"""SELECT i.study_instance_uid, MAX(i.patient_name) AS patient_name,
+                               MAX(i.patient_id) AS patient_id, MAX(i.accession_number) AS accession_number,
+                               MAX(i.modality) AS modality, MAX(i.study_description) AS study_description,
+                               MAX(i.calling_ae) AS calling_ae, MIN(i.received_at) AS first_received,
+                               MAX(i.received_at) AS last_received, COUNT(DISTINCT i.id) AS instances
+                        FROM instances i JOIN deliveries d ON d.instance_id = i.id
+                        WHERE i.superseded = 0 AND {match}
+                        GROUP BY i.study_instance_uid""", named)}
+            dests_by_study: dict = {}
+            for st in db.execute(
+                    f"""SELECT i.study_instance_uid, d.destination, d.state, COUNT(*) AS n,
+                               MAX(d.last_error) AS last_error, MAX(d.last_outcome) AS last_outcome
+                        FROM deliveries d JOIN instances i ON i.id = d.instance_id
+                        WHERE i.superseded = 0 AND {match}
+                        GROUP BY i.study_instance_uid, d.destination, d.state""", named):
+                dests = dests_by_study.setdefault(st["study_instance_uid"], {})
+                entry = dests.setdefault(st["destination"], {"counts": {}, "last_error": None})
+                entry["counts"][st["state"]] = st["n"]
+                if st["state"] != "done" and st["last_error"]:
+                    entry["last_error"] = st["last_error"]
+            return [{**dict(studies[u]), "destinations": dests_by_study.get(u, {})} for u in uids if u in studies]
 
     def events(self, limit: int = 100) -> list[dict]:
         with self.connect() as db:

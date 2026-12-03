@@ -102,6 +102,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     UNIQUE(report_id, destination_id)
 );
 CREATE INDEX IF NOT EXISTS ix_outbox_due ON outbox(destination_id, status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS ix_outbox_status ON outbox(status, last_attempt_at);
+CREATE INDEX IF NOT EXISTS ix_reports_device ON reports(device_id, received_at);
 """
 
 
@@ -134,6 +136,9 @@ class Database:
     def __init__(self, path: Path | str):
         self.path = str(path)
         self._lock = threading.RLock()
+        self._local = threading.local()
+        self._readers: list[sqlite3.Connection] = []
+        self._readers_lock = threading.Lock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None, timeout=30)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -147,6 +152,32 @@ class Database:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+        with self._readers_lock:
+            for conn in self._readers:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            self._readers.clear()
+
+    def _reader(self) -> sqlite3.Connection | None:
+        """A read-only connection for the calling thread (file databases only).
+
+        In WAL mode readers never wait for the writer, so the window can refresh its lists while
+        the engine is storing a large message, instead of queueing behind the write lock."""
+        if self.path == ":memory:":
+            return None
+        conn = getattr(self._local, "reader", None)
+        if conn is None:
+            conn = sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, check_same_thread=False,
+                                   isolation_level=None, timeout=30)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA cache_size=-1024")  # 1 MB: the lists read the newest rows, mostly from the OS cache
+            self._local.reader = conn
+            with self._readers_lock:  # not self._lock: that one is held for the whole of a write
+                self._readers.append(conn)
+        return conn
 
     def _tx(self):
         db = self
@@ -167,6 +198,13 @@ class Database:
         return _Tx()
 
     def query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        reader = None
+        try:
+            reader = self._reader()
+        except sqlite3.Error:
+            reader = None
+        if reader is not None:
+            return list(reader.execute(sql, tuple(params)))
         with self._lock:
             return list(self._conn.execute(sql, tuple(params)))
 

@@ -40,33 +40,71 @@ def make_tree(parent: tk.Misc, columns: list[tuple[str, str, int]], height: int 
     return tree
 
 
+def _sort_key(v):
+    try:
+        return (0, float(v), "")
+    except (TypeError, ValueError):
+        return (1, 0.0, str(v).lower())
+
+
 def sort_tree(tree: ttk.Treeview, col: str, reverse: bool) -> None:
+    """Sort by a column (click a heading; click again to reverse). The sort is kept across refreshes."""
     rows = [(tree.set(k, col), k) for k in tree.get_children("")]
-
-    def key(item: tuple[str, str]):
-        v = item[0]
-        try:
-            return (0, float(v))
-        except ValueError:
-            return (1, v.lower())
-
-    rows.sort(key=key, reverse=reverse)
+    rows.sort(key=lambda item: _sort_key(item[0]), reverse=reverse)
     for i, (_, k) in enumerate(rows):
         tree.move(k, "", i)
+    tree._ls_sort = (col, reverse)  # type: ignore[attr-defined]
+    tree._ls_order = [k for _, k in rows]  # type: ignore[attr-defined]
     tree.heading(col, command=lambda: sort_tree(tree, col, not reverse))
 
 
 def replace_rows(tree: ttk.Treeview, rows: list[tuple[str, tuple, tuple[str, ...]]]) -> None:
-    """Replace tree content while keeping the selection and scroll position."""
-    selected = set(tree.selection())
-    first = tree.yview()[0]
-    tree.delete(*tree.get_children(""))
-    for iid, values, tags in rows:
-        tree.insert("", "end", iid=iid, values=values, tags=tags)
-    keep = [i for i in selected if tree.exists(i)]
-    if keep:
-        tree.selection_set(keep)
-    tree.yview_moveto(first)
+    """Make the tree show ``rows``, touching only what changed.
+
+    Refreshes run every few seconds on lists of up to a few thousand rows, so rebuilding the whole
+    tree each time kept the UI busy. Instead we remember what each row showed last time and only
+    insert new rows, delete gone ones and update rows whose text or colour changed. Selection and
+    scroll position stay where they were. If the order of the rows that stay changed (rare: a new
+    sort), the tree is rebuilt.
+    """
+    sort = getattr(tree, "_ls_sort", None)
+    if sort is not None:
+        columns = list(tree["columns"])
+        if sort[0] in columns:
+            idx = columns.index(sort[0])
+            rows = sorted(rows, key=lambda r: _sort_key(r[1][idx] if idx < len(r[1]) else ""), reverse=sort[1])
+    shown: dict[str, tuple[tuple, tuple]] = getattr(tree, "_ls_rows", None) or {}
+    order: list[str] = getattr(tree, "_ls_order", None) or []
+    wanted = {str(iid): (tuple(values), tuple(tags)) for iid, values, tags in rows}
+    target = [str(iid) for iid, _, _ in rows]
+    if len(wanted) != len(target) or list(tree.get_children("")) != order:
+        rebuild = True  # duplicate ids, or someone else (a column sort) changed the tree
+    else:
+        kept = [i for i in order if i in wanted]
+        rebuild = kept != [i for i in target if i in shown]
+    if rebuild:
+        selected = set(tree.selection())
+        first = tree.yview()[0]
+        tree.delete(*tree.get_children(""))
+        for iid, values, tags in rows:
+            tree.insert("", "end", iid=iid, values=values, tags=tags)
+        keep = [i for i in selected if tree.exists(i)]
+        if keep:
+            tree.selection_set(keep)
+        tree.yview_moveto(first)
+    else:
+        gone = [i for i in order if i not in wanted]
+        if gone:
+            tree.delete(*gone)
+        for index, iid in enumerate(target):
+            values, tags = wanted[iid]
+            before = shown.get(iid)
+            if before is None:
+                tree.insert("", index, iid=iid, values=values, tags=tags)
+            elif before != (values, tags):
+                tree.item(iid, values=values, tags=tags)
+    tree._ls_rows = wanted  # type: ignore[attr-defined]
+    tree._ls_order = target  # type: ignore[attr-defined]
 
 
 class Form(ttk.Frame):
