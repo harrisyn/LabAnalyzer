@@ -345,3 +345,9 @@ async def test_stopping_a_worker_lets_the_send_in_flight_finish(tmp_path, http_s
         await asyncio.sleep(0.02)
     await w.stop()
     assert db.outbox_stats()["d1"] == {"sent": 1}  # recorded, so it is never sent a second time
+
+
+def test_legacy_marks_qc_runs():
+    r = _report()
+    r.is_qc = True
+    assert formats.legacy_json(r, {})["patient"]["is_qc"] is True

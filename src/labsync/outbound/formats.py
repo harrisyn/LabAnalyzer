@@ -151,6 +151,8 @@ def legacy_json(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
             "dob": iso_date_or_none(p.birth_date),  # 1.x sent null when unknown, never ""
             "sex": p.sex,
             "physician": p.physician,
+            # core-api-v2 reads this to keep QC runs off patients' orders; older servers ignore it.
+            "is_qc": report.is_qc,
         },
         "results": results,
     }
