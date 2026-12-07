@@ -26,10 +26,17 @@ from . import formats
 
 
 class DeliveryError(Exception):
-    def __init__(self, message: str, retryable: bool = True, status: int | None = None):
+    """``retryable``: try this item again later (False parks it as failed).
+
+    ``halt``: the destination itself is failing, so stop the current batch instead of trying every other
+    queued item. Defaults to ``retryable``; a sender sets it False for a retry that concerns only this
+    item (for example the receiving system has no order for this sample yet)."""
+
+    def __init__(self, message: str, retryable: bool = True, status: int | None = None, halt: bool | None = None):
         super().__init__(message)
         self.retryable = retryable
         self.status = status
+        self.halt = retryable if halt is None else halt
 
 
 # Statuses that describe the destination (wrong key, wrong URL, proxy, throttling, busy), not the

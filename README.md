@@ -53,7 +53,7 @@ It runs as a desktop app on Windows and macOS (and headless on any OS).
   See [docs/IMAGING.md](docs/IMAGING.md).
 - **Integrations (plugins)**: optional extras for a particular platform, such as pairing with a code, a status
   heartbeat and imaging devices managed on the platform's side. They stay hidden until turned on under
-  **Settings > Integrations**. A Serenity plugin is included; others can be added as Python packages.
+  **Settings > Integrations**. Serenity and ERPNext Healthcare plugins are included; others can be added as Python packages.
   See [docs/PLUGINS.md](docs/PLUGINS.md).
 - **Modern desktop app**: sidebar navigation, status cards, light and dark mode (or follow the system), and on
   Windows 11 a title bar that matches the theme.
@@ -101,6 +101,8 @@ Open **Imaging**, **Imaging settings…**, tick **Receive images**, add where im
 Platform-specific extras live in plugins and are off by default. To use the bundled Serenity plugin, open
 **Settings > Integrations**, turn on **Serenity** and paste the setup code from Serenity's Devices screen. It then
 offers a Serenity destination for results and for images, and shows its connection status in the sidebar.
+To fill in Lab Tests in ERPNext Healthcare, turn on **ERPNext Healthcare** there, enter the site address and an
+API key and secret, then add an **ERPNext Healthcare** destination.
 Details: [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ### Appearance

@@ -33,7 +33,10 @@ from typing import Any
 
 log = logging.getLogger("labsync.plugins")
 
-BUILTIN = {"serenity": "labsync.plugins.serenity:SerenityPlugin"}
+BUILTIN = {
+    "serenity": "labsync.plugins.serenity:SerenityPlugin",
+    "erpnext_healthcare": "labsync.plugins.erpnext:ErpnextHealthcarePlugin",
+}
 ENTRY_POINT_GROUP = "labsync.plugins"
 
 
