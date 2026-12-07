@@ -34,8 +34,9 @@ It runs as a desktop app on Windows and macOS (and headless on any OS).
   - FHIR R4 (transaction Bundle of Patient, Specimen, Observation and DiagnosticReport).
   - HL7 ORU^R01 to an LIS over MLLP.
   - A folder (JSON, CSV, HL7 or FHIR files) for systems that poll a share.
-- **Reliable by design**: every message is written to a local SQLite database before it is acknowledged
-  onward. A transactional outbox retries with exponential backoff, survives restarts and network outages,
+- **Reliable by design**: every message is written to a local SQLite database before it is acknowledged;
+  if that write fails the instrument is not told "received" (HL7 gets `AE`) and the message is kept in
+  `data/unsaved/`. A transactional outbox retries with exponential backoff, survives restarts and network outages,
   and parks permanently rejected items for review and one-click resend.
 - **Secure defaults**: TLS is verified against the operating system's trust store (hospital CAs work),
   credentials live in the OS credential store (Windows Credential Manager / macOS Keychain), the config file
@@ -43,7 +44,9 @@ It runs as a desktop app on Windows and macOS (and headless on any OS).
   an IP allow-list.
 - **Operations**: live instrument status, results browser with search, delivery queue with retry, raw message
   viewer (text and hex), rolling logs, single-instance guard, tray icon on Windows, auto-start, and a
-  checksum-verified updater.
+  checksum-verified updater. Tray alerts (also logged as `ALERT:`) when results are parked as failed, when a
+  destination has refused or been unreachable for 15 minutes, and when an instrument has sent nothing for
+  the time set in its extra options, e.g. `{"silence_alert_minutes": 120}`.
 - **Imaging (DICOM)**: an optional DICOM storage node for CT, MRI, X-ray and ultrasound devices. Every image is
   written to disk before the device is told "Success", then sent to each destination you choose (a PACS or any
   DICOM node, a cloud PACS communicator, a DICOMweb server), retrying until it arrives.

@@ -457,6 +457,10 @@ class MainWindow:
                     self._dirty["imaging"] = self._dirty["devices"] = True
                 elif kind == "imaging":
                     self._dirty["imaging"] = self._dirty["devices"] = True
+                elif kind in ("alert", "error"):
+                    # Problems nobody would otherwise see until they open the right page.
+                    self.tray.notify(str(data))
+                    self._dirty["delivery"] = True
         except Exception:
             pass
         shown = self._is_shown()

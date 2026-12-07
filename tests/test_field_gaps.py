@@ -13,6 +13,7 @@ import math
 import socket
 import sqlite3
 import threading
+import time
 
 import pytest
 from aiohttp import web
@@ -269,3 +270,78 @@ async def test_legacy_result_without_sample_id_is_parked_without_sending(http_se
         await s.send(_report(specimen=""), {})
     assert not e.value.retryable and calls == []
     await s.close()
+
+
+# --------------------------------------------------------------------------- charset, alerts, safe stop
+
+
+def test_hl7_charset_follows_msh18():
+    from labsync.protocols.hl7.handler import msh18_charset
+
+    msg = "MSH|^~\\&|A|B|||20240301||ORU^R01|1|P|2.3.1||||0||8859/1|||\rPID|1||P1||MÜLLER^ANA\r"
+    assert msh18_charset(msg.encode("latin-1")) == "8859/1"
+
+
+async def test_hl7_latin1_name_survives_without_declared_charset():
+    ctx = SessionContext(device_id="d", device_name="x", profile_id="p", options={},
+                         on_message=None, logger=logging.getLogger("labsync.test"))
+    got: list[LabMessage] = []
+
+    async def keep(m: LabMessage) -> None:
+        got.append(m)
+
+    ctx.on_message = keep
+    h = Hl7Handler(ctx)
+    await h.connection_made(FakeLink())
+    oru = MINDRAY_ORU.replace("OKAFOR^ADA", "MÜLLER^ANA").replace("|ASCII|||", "||||")
+    await h.data_received(mllp_wrap(oru, "latin-1"))
+    assert got[0].reports[0].patient.name.family == "MÜLLER"
+
+
+async def test_alerts_for_failed_results_stalled_destination_and_silent_device(tmp_path):
+    cfg = default_config()
+    cfg["destinations"] = [{**new_destination("http"), "id": "d1", "name": "LIS", "url": "http://127.0.0.1:9/x"}]
+    cfg["devices"] = [{"id": "dev1", "name": "XN", "profile": "generic_astm", "enabled": True,
+                       "transport": {"type": "tcp_server", "host": "127.0.0.1", "port": _free_port()},
+                       "options": {"silence_alert_minutes": 1}}]
+    db = Database(tmp_path / "x.db")
+    engine = Engine(cfg, db)
+    await engine.start()
+    try:
+        alerts: list[str] = []
+        db.store_message(LabMessage(device_id="dev1", protocol="astm", reports=[_report("A"), _report("B")]),
+                         lambda r: ["d1"])
+        with db._tx() as c:  # one parked as failed, one still waiting
+            c.execute("UPDATE outbox SET status='failed' WHERE id=(SELECT MIN(id) FROM outbox)")
+            c.execute("UPDATE outbox SET next_attempt_at='2999-01-01T00:00:00+00:00' WHERE status='pending'")
+        w = engine.workers["d1"]
+        w.last_error, w.error_since = "connection error: refused", time.monotonic() - 3600  # an hour ago
+        engine._started_at = time.monotonic() - 3600  # silent for an hour
+        engine.check_health()
+        while not engine.events.empty():
+            kind, data = engine.events.get_nowait()
+            if kind == "alert":
+                alerts.append(data)
+        assert any("could not be delivered to LIS" in a for a in alerts)
+        assert any("has not accepted results" in a for a in alerts)
+        assert any("No results from XN" in a for a in alerts)
+        engine.check_health()  # the same conditions are not reported again
+        assert [k for k, _ in list(engine.events.queue) if k == "alert"] == []
+    finally:
+        await engine.stop()
+
+
+async def test_stopping_a_worker_lets_the_send_in_flight_finish(tmp_path, http_server):
+    base, calls, state = http_server
+    state["delay"] = 0.5
+    db = Database(tmp_path / "x.db")
+    db.store_message(LabMessage(device_id="d", protocol="astm", reports=[_report()]), lambda r: ["d1"])
+    w = DestinationWorker({**new_destination("http"), "id": "d1", "url": base + "/results"}, db,
+                          lambda d: {}, lambda d: None)
+    w.start()
+    for _ in range(50):
+        if calls:
+            break
+        await asyncio.sleep(0.02)
+    await w.stop()
+    assert db.outbox_stats()["d1"] == {"sent": 1}  # recorded, so it is never sent a second time
