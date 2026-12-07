@@ -72,6 +72,12 @@ Download the latest release from the [Releases page](https://github.com/harrisyn
 
 Each release carries a `SHA256SUMS` file; the built-in updater refuses downloads that do not match it.
 
+**Windows SmartScreen**: the installer is not code-signed yet, so Windows may show "Windows protected your PC".
+Click **More info**, then **Run anyway**. This goes away once signing is set up.
+
+**Upgrading**: close LabSync first, including the copy in the tray (right-click the tray icon, **Quit**), then run
+the new installer. Settings, results and the delivery queue are kept.
+
 ### From source
 
 ```bash
@@ -89,6 +95,23 @@ Python 3.11+ with Tk is required for the GUI.
 2. Configure the analyzer's LIS/host interface to send to this PC's IP and that port.
 3. **Delivery > Add destination**: choose REST, FHIR, HL7 or folder, enter the URL and credentials, press **Test**.
 4. Results appear on the **Results** page as they arrive; **Delivery** shows what is queued, sent or failed.
+   After fixing a destination, select it and press **Retry failed** to send its failed items again, or pick rows
+   under **Failed deliveries** and press **Retry selected**.
+
+### When something goes wrong
+
+- **Nothing was delivered, but nothing failed**: a wrong key or URL (401, 403, 404...) or a server error (5xx)
+  holds the queue and keeps retrying, so once the destination is fixed everything queued goes out on its own.
+  If it has been refused or unreachable for 15 minutes, LabSync raises a tray alert.
+- **Items under Failed deliveries**: the receiver rejected those results (for example 400 or 422), and they are not
+  retried on their own. The **Code** and **Error** columns show the reply; fix the cause, then **Retry failed** on
+  the destination or **Retry selected**.
+- **An instrument went quiet**: set `{"silence_alert_minutes": 120}` in the instrument's extra options to get an
+  alert when it sends nothing for that long.
+- **The database refused a message**: the analyzer is not told "received", and the raw message is saved in
+  `data/unsaved/` in the data folder so nothing is lost.
+- **"LabSync is already running" but no window**: launching LabSync again brings a copy hidden in the tray to the
+  front. If that copy has stopped responding, LabSync offers to end it and start fresh.
 
 ### Imaging
 
@@ -230,7 +253,11 @@ The 1.x receiver (core-api-v2 `POST /lab-analyzer-results`) stores the top-level
 local wall-clock time with **no** offset (an offset gets HTTP 400 "can't subtract offset-naive and offset-aware
 datetimes"), the top-level `timestamp` is when LabSync received the result (the server shows the newest row per
 sample by it), `dob` is a date or `null`, and a result without a sample ID is parked instead of sent, because the
-server requires `patient.sample_id`.
+server requires `patient.sample_id`. `patient.is_qc` is `true` for QC runs, so the server can keep them off
+patients' orders (older servers ignore it).
+
+In the LabSync and FHIR formats the opposite holds: every date-time carries a UTC offset, and a time the analyzer
+sent without one is read as this computer's local time.
 
 ### Order lookup (host queries)
 
@@ -265,7 +292,10 @@ Code map:
 | `src/labsync/transport/` | TCP server/client and serial links; one handler per connection |
 | `src/labsync/storage/` | SQLite store and outbox |
 | `src/labsync/outbound/` | Payload formats, senders, delivery workers, order lookup |
-| `src/labsync/engine.py` | Wires it together on a background asyncio loop |
+| `src/labsync/engine.py` | Wires it together on a background asyncio loop; alerts |
+| `src/labsync/imaging/` | DICOM storage node, image store and forwarding |
+| `src/labsync/plugins/` | Platform integrations (Serenity) and the plugin loader |
+| `src/labsync/instance.py` | Single-instance lock and "bring the running copy forward" |
 | `src/labsync/gui/` | Tkinter interface |
 | `packaging/`, `.github/workflows/` | PyInstaller spec, Windows installer, macOS DMG, CI and release |
 
