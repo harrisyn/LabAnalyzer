@@ -5,13 +5,71 @@ from __future__ import annotations
 import base64
 import csv
 import io
-from datetime import UTC, datetime
+from datetime import date, datetime
 from typing import Any
 
 from .. import __version__
 from ..models import Report
 
 SCHEMA = "labsync.result.v1"
+
+
+def aware_ts(value: Any) -> str:
+    """Return an ISO 8601 date-time that always carries a UTC offset.
+
+    Instruments send local clock times with no zone (ASTM/HL7 ``YYYYMMDDHHMMSS``), which the
+    parsers keep as naive ISO strings. The LabSync JSON and FHIR formats promise an unambiguous
+    instant (FHIR requires the offset whenever a time is present), so a naive time is read as
+    this computer's local time and given its offset. The legacy format does the opposite (see
+    ``local_naive_ts``). Dates without a time and text that is not a date are returned
+    unchanged; an empty value stays empty."""
+    if value in (None, ""):
+        return ""
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip()
+        if "T" not in text and " " not in text:
+            return text  # a bare date (or not a date at all): nothing to anchor
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text
+    if dt.tzinfo is None:
+        dt = dt.astimezone()  # naive = local wall-clock time
+    return dt.isoformat()
+
+
+def iso_date_or_none(value: Any) -> str | None:
+    """A calendar date as ``YYYY-MM-DD``, or ``None``.
+
+    Instruments send birth dates that are empty, partial ("1980"), placeholders ("00000000") or
+    full time stamps. A receiver with a ``date`` column rejects anything but a real date (an empty
+    string included), which fails the whole result, so send null rather than pass them through."""
+    text = str(value or "").strip()
+    if len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def local_naive_ts(value: Any) -> str:
+    """A full date-time as this computer's local wall-clock time with no offset, the way 1.x sent it.
+
+    The 1.x receiver (core-api-v2 ``lab_analyzer_results``) stores the top-level ``timestamp`` in a
+    PostgreSQL ``timestamp without time zone`` column. asyncpg refuses a zone-aware value there
+    ("can't subtract offset-naive and offset-aware datetimes", answered as HTTP 400), so the legacy
+    payload must never carry an offset. A time that has one is converted to local time first."""
+    out = aware_ts(value)
+    if not out or ("T" not in out and " " not in out):
+        return ""
+    try:
+        dt = datetime.fromisoformat(out)
+    except ValueError:
+        return ""
+    return dt.astimezone().replace(tzinfo=None).isoformat()
 
 
 def _clean(d: dict[str, Any]) -> dict[str, Any]:
@@ -29,7 +87,7 @@ def labsync_json(report: Report, ctx: dict[str, Any], include_attachments: bool 
             "id": ctx.get("device_id"), "name": ctx.get("device_name"), "profile": ctx.get("profile"),
             "vendor": ctx.get("vendor"), "model": ctx.get("model"), "protocol": ctx.get("protocol"),
         }),
-        "received_at": ctx.get("received_at"),
+        "received_at": aware_ts(ctx.get("received_at")),
         "is_qc": report.is_qc,
         "patient": _clean({
             "id": p.id, "alternate_ids": p.alternate_ids,
@@ -39,14 +97,14 @@ def labsync_json(report: Report, ctx: dict[str, Any], include_attachments: bool 
         }) or None,
         "specimen": _clean({
             "id": s.id, "instrument_specimen_id": s.instrument_specimen_id, "type": s.type,
-            "collected_at": s.collected_at, "priority": s.priority, "rack": s.rack, "position": s.position,
+            "collected_at": aware_ts(s.collected_at), "priority": s.priority, "rack": s.rack, "position": s.position,
             "requested_tests": s.requested_tests,
         }),
         "results": [
             _clean({
                 "sequence": o.sequence, "code": o.code, "name": o.name, "value": o.value,
                 "numeric_value": o.numeric_value, "units": o.units, "reference_range": o.reference_range,
-                "flags": o.flags, "abnormal": o.abnormal, "status": o.status, "observed_at": o.observed_at,
+                "flags": o.flags, "abnormal": o.abnormal, "status": o.status, "observed_at": aware_ts(o.observed_at),
                 "instrument": o.instrument, "comments": o.comments,
             })
             for o in report.observations
@@ -74,21 +132,27 @@ def legacy_json(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
             "value": num if num is not None and not o.value.strip().startswith(("<", ">")) else o.value,
             "unit": o.units,
             "flags": ",".join(o.flags),
-            "timestamp": o.observed_at or ctx.get("received_at"),
+            # A full local date-time with no offset, as 1.x sent it; a bare date falls back to the received time.
+            "timestamp": local_naive_ts(o.observed_at) or local_naive_ts(ctx.get("received_at")),
             "sequence": str(o.sequence),
         })
     return {
         "instance_id": ctx.get("instance_id", ""),
         "analyzer_type": ctx.get("legacy_analyzer_type") or ctx.get("model") or ctx.get("device_name", ""),
-        "timestamp": datetime.now(UTC).isoformat(),
+        # Naive local time (the server column has no time zone). The time LabSync received the result,
+        # not the time of this attempt: the server shows the newest row per sample by this value, so a
+        # delayed retry of an earlier run must not overtake a rerun that was delivered first.
+        "timestamp": local_naive_ts(ctx.get("received_at")) or datetime.now().isoformat(),
         "patient": {
             "db_id": ctx.get("report_db_id"),
             "patient_id": p.id or s.id,
             "sample_id": s.id,
             "name": p.name.full,
-            "dob": p.birth_date,
+            "dob": iso_date_or_none(p.birth_date),  # 1.x sent null when unknown, never ""
             "sex": p.sex,
             "physician": p.physician,
+            # core-api-v2 reads this to keep QC runs off patients' orders; older servers ignore it.
+            "is_qc": report.is_qc,
         },
         "results": results,
     }
@@ -120,7 +184,7 @@ def fhir_bundle(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
     if s.type:
         spec["type"] = {"text": s.type}
     if s.collected_at:
-        spec["collection"] = {"collectedDateTime": s.collected_at}
+        spec["collection"] = {"collectedDateTime": aware_ts(s.collected_at)}
     if s.id:
         entries.append({"fullUrl": specimen_ref, "resource": spec,
                         "request": {"method": "POST", "url": "Specimen",
@@ -142,7 +206,7 @@ def fhir_bundle(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
         if s.id:
             res["specimen"] = {"reference": specimen_ref}
         if o.observed_at:
-            res["effectiveDateTime"] = o.observed_at
+            res["effectiveDateTime"] = aware_ts(o.observed_at)
         num = o.numeric_value
         if num is not None and not o.value.strip().startswith(("<", ">")):
             res["valueQuantity"] = _clean({"value": num, "unit": o.units})
@@ -161,7 +225,7 @@ def fhir_bundle(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
         "status": "final",
         "identifier": [{"system": "urn:labsync:report", "value": report.id}],
         "code": {"text": ", ".join(s.requested_tests) or ctx.get("device_name") or "Laboratory results"},
-        "issued": ctx.get("received_at"),
+        "issued": aware_ts(ctx.get("received_at")),
         "result": obs_refs,
     }
     if patient_ref:
@@ -181,5 +245,5 @@ def csv_rows(report: Report, ctx: dict[str, Any]) -> str:
     for o in report.observations:
         w.writerow([ctx.get("received_at"), ctx.get("device_name"), report.specimen.id, report.patient.id,
                     report.patient.name.full, o.code, o.name, o.value, o.units, o.reference_range, " ".join(o.flags),
-                    o.status, o.observed_at])
+                    o.status, aware_ts(o.observed_at)])
     return buf.getvalue()

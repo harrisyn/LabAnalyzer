@@ -22,6 +22,7 @@ import dataclasses
 import logging
 import queue
 import threading
+import time
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,10 @@ from .storage.db import Database
 from .transport.runner import DeviceRunner, DeviceStatus
 
 log = logging.getLogger("labsync.engine")
+
+
+class StorageError(RuntimeError):
+    """The database refused an inbound message; the handler must not acknowledge it."""
 
 
 class Engine:
@@ -59,6 +64,10 @@ class Engine:
         self.workers: dict[str, DestinationWorker] = {}
         self.running = False
         self._housekeeping: asyncio.Task | None = None
+        self._health: asyncio.Task | None = None
+        self._alerted: set[str] = set()  # conditions already reported, until they clear
+        self._failed_seen: dict[str, int] = {}
+        self._started_at = 0.0
         self._orders = None
 
     # ------------------------------------------------------------------ threading helpers
@@ -115,6 +124,9 @@ class Engine:
         await self._sync_imaging()
         self._start_link_tasks()
         self._housekeeping = asyncio.create_task(self._housekeeping_loop())
+        self._started_at = time.monotonic()
+        self._failed_seen = {k: v.get("failed", 0) for k, v in self.db.outbox_stats().items()}
+        self._health = asyncio.create_task(self._health_loop())
         log.info("engine started: %d device(s), %d destination(s), imaging %s", len(self.runners),
                  len(self.workers), "on" if self.imaging_on else "off")
         self._publish("engine", "started")
@@ -153,7 +165,7 @@ class Engine:
         if not self.running:
             return
         self.running = False
-        for task in (self._housekeeping, *self._link_tasks.values()):
+        for task in (self._housekeeping, self._health, *self._link_tasks.values()):
             if task is not None:
                 task.cancel()
         self._link_tasks.clear()
@@ -332,6 +344,70 @@ class Engine:
         self.runners[dev["id"]] = runner
         await runner.start()
 
+    # ------------------------------------------------------------------ alerts
+    DELIVERY_STALL_MINUTES = 15
+
+    def _alert(self, key: str, text: str) -> None:
+        """Report a problem once (log + GUI tray notification) until ``_clear`` re-arms it."""
+        if key in self._alerted:
+            return
+        self._alerted.add(key)
+        log.warning("ALERT: %s", text)
+        self._publish("alert", text)
+
+    def _clear(self, key: str, text: str | None = None) -> None:
+        if key in self._alerted:
+            self._alerted.discard(key)
+            if text:
+                log.info("resolved: %s", text)
+                self._publish("alert", text)
+
+    def check_health(self) -> None:
+        """Turn quiet failures into alerts: results parked as failed, a destination that has been
+        refusing or unreachable for a while, and an instrument that has gone silent."""
+        stats = self.db.outbox_stats()
+        now = time.monotonic()
+        for dest in self.config.get("destinations", []):
+            did, name = dest["id"], dest.get("name") or dest["id"]
+            worker = self.workers.get(did)
+            st = stats.get(did, {})
+            failed = st.get("failed", 0)
+            new_failed = failed - self._failed_seen.get(did, 0)
+            self._failed_seen[did] = failed
+            if new_failed > 0:
+                self._alerted.discard(f"failed:{did}")  # every new batch of failures is worth a notice
+                self._alert(f"failed:{did}", f"{new_failed} result(s) could not be delivered to {name} and need "
+                            f"review (Delivery page): {worker.last_error if worker else ''}".rstrip(": "))
+            if worker is None:
+                continue
+            if worker.last_error and st.get("pending", 0):
+                since = worker.error_since or now
+                if now - since >= self.DELIVERY_STALL_MINUTES * 60:
+                    self._alert(f"stall:{did}", f"{name} has not accepted results for {self.DELIVERY_STALL_MINUTES}+ "
+                                f"minutes; {st.get('pending', 0)} waiting. Last error: {worker.last_error}")
+            elif not worker.last_error:
+                self._clear(f"stall:{did}", f"{name} is accepting results again")
+        for dev in self.config.get("devices", []):
+            minutes = float((dev.get("options") or {}).get("silence_alert_minutes", 0) or 0)
+            runner = self.runners.get(dev.get("id", ""))
+            if minutes <= 0 or runner is None:
+                continue
+            key = f"silent:{runner.id}"
+            last = runner.last_message_monotonic or self._started_at
+            if now - last >= minutes * 60:
+                self._alert(key, f"No results from {runner.name} for {minutes:g}+ minutes "
+                            f"(link: {runner.status.state} {runner.status.detail})".rstrip())
+            else:
+                self._clear(key, f"{runner.name} is sending results again")
+
+    async def _health_loop(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            try:
+                self.check_health()
+            except Exception:
+                log.exception("health check failed")
+
     async def _housekeeping_loop(self) -> None:
         while True:
             await asyncio.sleep(3600)
@@ -384,10 +460,14 @@ class Engine:
     async def _on_message(self, msg: LabMessage) -> None:
         try:
             message_id, stored = self.db.store_message(msg, self._destinations_for(msg.device_id))
-        except Exception:
+        except Exception as exc:
             log.exception("failed to store message from %s", msg.device_id)
-            self._publish("error", f"storage failure for {msg.device_id}")
-            return
+            spooled = self._spool_unsaved(msg)
+            self._publish("error", f"storage failure for {msg.device_id}"
+                          + (f"; raw data kept in {spooled}" if spooled else ""))
+            # Raise so the protocol handler does not acknowledge data it could not keep: HL7 answers
+            # AE and POCT1-A / vendor protocols withhold their ACK, so the instrument sends it again.
+            raise StorageError(f"could not store message: {exc}") from exc
         runner = self.runners.get(msg.device_id)
         if runner is not None:
             runner.note_message()
@@ -404,6 +484,32 @@ class Engine:
             worker.wake()
         self._publish("message", {"message_id": message_id, "device_id": msg.device_id,
                                   "reports": [rid for rid, _ in stored], "results": n_obs})
+
+    def _spool_unsaved(self, msg: LabMessage) -> str:
+        """Last resort when the database refuses a message: write it to ``data/unsaved`` so the
+        result is not lost (the instrument may already consider it delivered). Returns the path."""
+        import json
+        from datetime import UTC, datetime
+
+        from .models import report_to_dict
+
+        if self.db.path == ":memory:":
+            return ""
+        try:
+            folder = Path(self.db.path).parent / "unsaved"
+            folder.mkdir(parents=True, exist_ok=True)
+            stem = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%f')}-{''.join(c if c.isalnum() else '_' for c in msg.device_id)}"
+            path = folder / f"{stem}.json"
+            path.write_text(json.dumps({
+                "device_id": msg.device_id, "protocol": msg.protocol, "message_type": msg.message_type,
+                "received_at": msg.received_at.isoformat(), "peer": msg.peer,
+                "raw_latin1": msg.raw.decode("latin-1"), "reports": [report_to_dict(r) for r in msg.reports],
+            }, default=str, indent=1), encoding="utf-8")
+            log.error("message from %s kept in %s; re-import it once storage works", msg.device_id, path)
+            return str(path)
+        except Exception:
+            log.exception("could not spool unsaved message from %s", msg.device_id)
+            return ""
 
     async def _on_outbound(self, msg: LabMessage) -> None:
         with contextlib.suppress(Exception):

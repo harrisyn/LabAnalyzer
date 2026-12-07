@@ -32,6 +32,12 @@ class DeliveryError(Exception):
         self.status = status
 
 
+# Statuses that describe the destination (wrong key, wrong URL, proxy, throttling, busy), not the
+# result being sent. They are retried with backoff instead of parking each result as failed: once
+# the key or URL is corrected, everything queued goes out without anyone re-queuing it by hand.
+DESTINATION_LEVEL_STATUSES = (401, 403, 404, 405, 407, 408, 409, 423, 425, 429)
+
+
 class Sender:
     def __init__(self, dest: dict[str, Any]):
         self.dest = dest
@@ -127,6 +133,13 @@ class HttpSender(Sender):
         headers.update(extra or {})
         auth = self.dest.get("auth") or {}
         method = auth.get("method", "none")
+        missing = {"api_key": ("api_key",), "bearer": ("token",), "basic": ("password",),
+                   "oauth2": ("client_secret",)}.get(method, ())
+        if any(not auth.get(f) for f in missing):
+            # Usually the credential store was not readable (another Windows account, a service, a
+            # reset profile). Sending without it would only earn 401s; hold the queue instead.
+            raise DeliveryError(f"{method} credential is empty: re-enter it in the destination settings"
+                                " (it could not be read from the credential store)", retryable=True)
         if method == "api_key" and auth.get("api_key"):
             headers[auth.get("header") or "X-API-Key"] = auth["api_key"]
         elif method == "bearer" and auth.get("token"):
@@ -149,6 +162,9 @@ class HttpSender(Sender):
         return self.dest.get("url", "")
 
     async def send(self, report: Report, ctx: dict[str, Any]) -> tuple[int | None, str]:
+        if self.dest.get("payload_format") == "legacy" and not report.specimen.id:
+            # The 1.x receiver answers 400 "Sample ID is required" for these every time.
+            raise DeliveryError("no sample ID: the receiving server (1.x format) requires one", retryable=False)
         session = await self._get_session()
         body, ctype = self.body_for(report, ctx)
         url = self.url_for(report, ctx)
@@ -165,13 +181,13 @@ class HttpSender(Sender):
                     if resp.status == 401 and self._oauth is not None and attempt == 0:
                         self._oauth.invalidate()
                         continue
-                    retryable = resp.status >= 500 or resp.status in (408, 409, 423, 425, 429)
+                    retryable = resp.status >= 500 or resp.status in DESTINATION_LEVEL_STATUSES
                     raise DeliveryError(f"HTTP {resp.status}: {text[:500]}", retryable=retryable, status=resp.status)
             except aiohttp.ClientSSLError as exc:
                 raise DeliveryError(f"TLS error: {exc}", retryable=True) from exc
             except (TimeoutError, aiohttp.ClientError) as exc:
                 raise DeliveryError(f"connection error: {exc.__class__.__name__}: {exc}", retryable=True) from exc
-        raise DeliveryError("unauthorised after refreshing the OAuth2 token", retryable=False, status=401)
+        raise DeliveryError("unauthorised after refreshing the OAuth2 token", retryable=True, status=401)
 
     async def test(self) -> str:
         session = await self._get_session()
@@ -223,7 +239,11 @@ class MllpSender(Sender):
             return
         timeout = float(self.dest.get("timeout", 30))
         try:
-            ssl_ctx = ssl.create_default_context() if self.dest.get("tls") else None
+            ssl_ctx = _ssl_context(self.dest) if self.dest.get("tls") else None
+            if ssl_ctx is False:  # verify_tls off
+                ssl_ctx = ssl.create_default_context()
+                ssl_ctx.check_hostname = False
+                ssl_ctx.verify_mode = ssl.CERT_NONE
             self._reader, self._writer = await asyncio.wait_for(
                 asyncio.open_connection(self.dest["host"], int(self.dest.get("port", 2575)), ssl=ssl_ctx), timeout)
         except (TimeoutError, OSError) as exc:
@@ -249,9 +269,21 @@ class MllpSender(Sender):
             except (TimeoutError, OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
                 await self._drop()
                 raise DeliveryError(f"no acknowledgement: {exc.__class__.__name__}") from exc
-        ack = hl7.parse(raw.decode("utf-8", errors="replace"))
+        try:
+            ack = hl7.parse(raw.decode("utf-8", errors="replace").strip("\r\n\x0b\x1c"))
+        except ValueError as exc:
+            async with self._lock:
+                await self._drop()
+            raise DeliveryError(f"unreadable acknowledgement: {exc}") from exc
         msa = ack.first("MSA")
         code = msa.get(1).upper() if msa else ""
+        sent_id = hl7.parse(text).msh.get(10)
+        if msa is not None and sent_id and msa.get(2) and msa.get(2) != sent_id:
+            # A late ACK for an earlier message (one that timed out) is still in the stream: this
+            # result's fate is unknown, so resend it on a fresh connection.
+            async with self._lock:
+                await self._drop()
+            raise DeliveryError(f"acknowledgement for {msa.get(2)!r} does not match message {sent_id!r}")
         if code in ("AA", "CA"):
             return None, f"ACK {code}"
         detail = msa.get(3) if msa else "no MSA segment"

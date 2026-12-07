@@ -34,8 +34,9 @@ It runs as a desktop app on Windows and macOS (and headless on any OS).
   - FHIR R4 (transaction Bundle of Patient, Specimen, Observation and DiagnosticReport).
   - HL7 ORU^R01 to an LIS over MLLP.
   - A folder (JSON, CSV, HL7 or FHIR files) for systems that poll a share.
-- **Reliable by design**: every message is written to a local SQLite database before it is acknowledged
-  onward. A transactional outbox retries with exponential backoff, survives restarts and network outages,
+- **Reliable by design**: every message is written to a local SQLite database before it is acknowledged;
+  if that write fails the instrument is not told "received" (HL7 gets `AE`) and the message is kept in
+  `data/unsaved/`. A transactional outbox retries with exponential backoff, survives restarts and network outages,
   and parks permanently rejected items for review and one-click resend.
 - **Secure defaults**: TLS is verified against the operating system's trust store (hospital CAs work),
   credentials live in the OS credential store (Windows Credential Manager / macOS Keychain), the config file
@@ -43,7 +44,9 @@ It runs as a desktop app on Windows and macOS (and headless on any OS).
   an IP allow-list.
 - **Operations**: live instrument status, results browser with search, delivery queue with retry, raw message
   viewer (text and hex), rolling logs, single-instance guard, tray icon on Windows, auto-start, and a
-  checksum-verified updater.
+  checksum-verified updater. Tray alerts (also logged as `ALERT:`) when results are parked as failed, when a
+  destination has refused or been unreachable for 15 minutes, and when an instrument has sent nothing for
+  the time set in its extra options, e.g. `{"silence_alert_minutes": 120}`.
 - **Imaging (DICOM)**: an optional DICOM storage node for CT, MRI, X-ray and ultrasound devices. Every image is
   written to disk before the device is told "Success", then sent to each destination you choose (a PACS or any
   DICOM node, a cloud PACS communicator, a DICOMweb server), retrying until it arrives.
@@ -208,14 +211,24 @@ Optional members: `patient.alternate_ids`, `patient.physician`, `patient.locatio
 `results[].reference_range`, `results[].status`, `results[].comments`, `qc` (for QC runs), and `attachments`
 (base64 images, when enabled on the destination).
 
-The receiver should answer 2xx once the result is stored. 408, 409, 423, 425, 429 and 5xx are retried with
-backoff; other 4xx responses park the item as failed for review.
+The receiver should answer 2xx once the result is stored. 5xx and the statuses that describe the destination
+rather than the result (401, 403, 404, 405, 407, 408, 409, 423, 425, 429) are retried with backoff, and the
+rest of the queue waits instead of failing item by item, so fixing a key or URL lets everything queued go out.
+Other 4xx responses (400, 413, 422...) park the item as failed for review. Numbers that are not finite and
+ambiguous values such as `1,234` are sent as text only, never as `numeric_value`.
 
 ### Existing 1.x integrations (`payload_format: "legacy"`)
 
 Upgrading keeps the old `config.json` behaviour: the 1.x server settings become an HTTP destination using the
 exact 1.x JSON shape (`instance_id`, `analyzer_type`, `patient{...}`, `results[...]`). The original file is kept
 as `config.v1.backup.json`, and secrets move into the OS credential store.
+
+The 1.x receiver (core-api-v2 `POST /lab-analyzer-results`) stores the top-level `timestamp` in a Postgres
+`timestamp without time zone` column and keeps `patient` and `results` as JSON. So in this format every time is
+local wall-clock time with **no** offset (an offset gets HTTP 400 "can't subtract offset-naive and offset-aware
+datetimes"), the top-level `timestamp` is when LabSync received the result (the server shows the newest row per
+sample by it), `dob` is a date or `null`, and a result without a sample ID is parked instead of sent, because the
+server requires `patient.sample_id`.
 
 ### Order lookup (host queries)
 
