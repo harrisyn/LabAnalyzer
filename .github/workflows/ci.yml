@@ -50,6 +50,7 @@ jobs:
   # without asking, replace the files, and start it again.
   windows-installer:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -70,8 +71,11 @@ jobs:
         run: |
           $setup = (Resolve-Path dist\LabSync-Setup-0.0.1.exe).Path
           $exe = "$env:ProgramFiles\LabSync\LabSync.exe"
+          # Not Start-Process -Wait: that also waits for the LabSync that setup starts again.
           function Install([string]$log) {
-            $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+            Write-Host "Running setup ($log)"
+            $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
+            if (-not $p.WaitForExit(300000)) { Get-Content $log; throw "setup did not finish in 5 minutes" }
             if ($p.ExitCode -ne 0) { Get-Content $log; throw "setup exited with $($p.ExitCode)" }
           }
           Install "$env:RUNNER_TEMP\first.log"
@@ -86,6 +90,7 @@ jobs:
           if (-not (Get-Process LabSync -ErrorAction SilentlyContinue)) { throw "LabSync was not started again after the upgrade" }
           $quit = Get-Content "$env:LOCALAPPDATA\LabSync\logs\*.log" -ErrorAction SilentlyContinue | Select-String "quitting at another process's request"
           if (-not $quit) { Write-Host "::warning::LabSync did not log a clean quit; it was ended by force" }
+          Write-Host "Asking LabSync to quit"
           & "$env:ProgramFiles\LabSync\labsync-cli.exe" quit --wait 30
           if ($LASTEXITCODE -ne 0) { throw "labsync-cli quit failed" }
           Start-Sleep 5
