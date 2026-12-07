@@ -99,7 +99,8 @@ class MainWindow:
         self._build()
         theme.on_change(self._recolor)
         self._recolor()
-        self.tray = Tray(str(paths.resource_path("icon.png")), "LabSync", self.show, self.quit)
+        self.tray = Tray(str(paths.resource_path("icon.png")), "LabSync", self.show,
+                         lambda: self.root.after(0, self.quit))  # menu runs on the tray thread
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         if sys.platform == "darwin":
             root.createcommand("tk::mac::ReopenApplication", self.show)
@@ -434,6 +435,8 @@ class MainWindow:
 
     # ================================================================== refresh
     def _poll_events(self) -> None:
+        if self.quitting:
+            return
         changed_devices = False
         try:
             for _ in range(500):
@@ -481,6 +484,8 @@ class MainWindow:
         self.root.after_idle(self._catch_up)
 
     def _catch_up(self) -> None:
+        if self.quitting:
+            return
         try:
             self._update_kpis()
             self._dirty["imaging"] = True
@@ -489,6 +494,9 @@ class MainWindow:
             log.exception("GUI refresh failed")
 
     def _periodic(self) -> None:
+        # Shutting down closes the database; a timer already queued must not read it.
+        if self.quitting:
+            return
         if self._is_shown():
             try:
                 self._update_kpis()
@@ -1193,8 +1201,10 @@ class MainWindow:
         self.root.update_idletasks()
         self.tray.stop()
         self.engine.shutdown_thread()
-        self.db.close()
-        self.root.after(0, self.root.destroy)
+        # Destroy the window now, which also cancels its pending timers, and leave closing the
+        # database to run() once the main loop has ended. Closing it here let a refresh timer
+        # that was already due read the closed database ("Cannot operate on a closed database").
+        self.root.destroy()
 
 
 def _open_path(path) -> None:
@@ -1236,5 +1246,5 @@ def run(mgr: ConfigManager, minimized: bool = False) -> int:
     finally:
         if not window.quitting:
             window.engine.shutdown_thread()
-            db.close()
+        db.close()
     return 0

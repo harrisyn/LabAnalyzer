@@ -320,3 +320,47 @@ def test_cli_parse_and_profiles(tmp_path, capsys):
     assert main(["--home", str(tmp_path / "h"), "profiles"]) == 0
     assert "sysmex_xn_l" in capsys.readouterr().out
     assert main(["--home", str(tmp_path / "h"), "check-config"]) == 0
+
+
+# --------------------------------------------------------------------------- timestamps
+
+def _has_offset(value: str) -> bool:
+    from datetime import datetime as _dt
+
+    return _dt.fromisoformat(value).tzinfo is not None
+
+
+def test_aware_ts():
+    from labsync.outbound.formats import aware_ts
+
+    assert _has_offset(aware_ts("2026-12-03T09:58:18"))  # instrument local time, no zone
+    assert aware_ts("2026-12-03T09:58:18.123+00:00") == "2026-12-03T09:58:18.123000+00:00"
+    assert _has_offset(aware_ts("2026-12-03T09:58:18Z"))
+    assert aware_ts("2026-12-03") == "2026-12-03"  # a date stays a date
+    assert aware_ts("") == "" and aware_ts(None) == ""
+    assert aware_ts("not a date") == "not a date"
+
+
+def test_outbound_timestamps_are_zone_aware():
+    """Servers with timestamptz columns reject naive times (HTTP 400 from asyncpg)."""
+    from labsync.outbound import formats
+
+    r = _report()
+    r.specimen.collected_at = "2026-12-03T09:40:00"
+    r.observations.append(Observation(code="HGB", value="13", observed_at="2026-12-03T09:58:18"))
+    r.observations.append(Observation(code="PLT", value="250", observed_at="2026-12-03"))
+    ctx = {"received_at": "2026-12-03T09:58:18.695+00:00", "instance_id": "I1"}
+
+    legacy = formats.legacy_json(r, ctx)
+    assert _has_offset(legacy["timestamp"])
+    for res in legacy["results"]:  # no observed time, a naive time, and a bare date
+        assert _has_offset(res["timestamp"]), res
+    assert legacy["results"][2]["timestamp"] == "2026-12-03T09:58:18.695000+00:00"  # date only: falls back
+
+    body = formats.labsync_json(r, ctx)
+    assert _has_offset(body["received_at"]) and _has_offset(body["specimen"]["collected_at"])
+    assert _has_offset(body["results"][1]["observed_at"])
+
+    bundle = formats.fhir_bundle(r, ctx)
+    obs = [e["resource"] for e in bundle["entry"] if e["resource"]["resourceType"] == "Observation"]
+    assert _has_offset(obs[1]["effectiveDateTime"])
