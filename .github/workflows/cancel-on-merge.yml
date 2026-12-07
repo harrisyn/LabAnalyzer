@@ -1,0 +1,29 @@
+name: Cancel CI after merge
+
+# When a pull request is merged, any CI run still queued or running for its
+# branch is no longer needed, so cancel it.
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+
+jobs:
+  cancel:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancel leftover CI runs for the merged branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          for status in queued in_progress waiting pending requested; do
+            gh run list --repo "$REPO" --workflow ci.yml --branch "$BRANCH" \
+              --status "$status" --limit 100 --json databaseId --jq '.[].databaseId'
+          done | sort -u | while read -r id; do
+            echo "Cancelling run $id"
+            gh run cancel "$id" --repo "$REPO" || true
+          done
