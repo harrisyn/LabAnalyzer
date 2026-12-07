@@ -209,13 +209,18 @@ def pid_alive(pid: int) -> bool:
             return code.value == 259  # STILL_ACTIVE
         finally:
             kernel32.CloseHandle(handle)
+    try:  # our own exited child (a copy we just ended) lingers as a zombie until reaped
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return False
+    except ChildProcessError:
+        pass
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    try:  # an exited child nobody has reaped yet still answers kill(0)
+    try:  # Linux: someone else's exited child that its parent hasn't reaped
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
     except (OSError, IndexError):
         return True
