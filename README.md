@@ -220,6 +220,13 @@ Upgrading keeps the old `config.json` behaviour: the 1.x server settings become 
 exact 1.x JSON shape (`instance_id`, `analyzer_type`, `patient{...}`, `results[...]`). The original file is kept
 as `config.v1.backup.json`, and secrets move into the OS credential store.
 
+The 1.x receiver (core-api-v2 `POST /lab-analyzer-results`) stores the top-level `timestamp` in a Postgres
+`timestamp without time zone` column and keeps `patient` and `results` as JSON. So in this format every time is
+local wall-clock time with **no** offset (an offset gets HTTP 400 "can't subtract offset-naive and offset-aware
+datetimes"), the top-level `timestamp` is when LabSync received the result (the server shows the newest row per
+sample by it), `dob` is a date or `null`, and a result without a sample ID is parked instead of sent, because the
+server requires `patient.sample_id`.
+
 ### Order lookup (host queries)
 
 Set **Settings -> Order source** to an HTTP URL. When an analyzer asks for a specimen's work, LabSync calls

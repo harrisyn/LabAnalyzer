@@ -162,6 +162,9 @@ class HttpSender(Sender):
         return self.dest.get("url", "")
 
     async def send(self, report: Report, ctx: dict[str, Any]) -> tuple[int | None, str]:
+        if self.dest.get("payload_format") == "legacy" and not report.specimen.id:
+            # The 1.x receiver answers 400 "Sample ID is required" for these every time.
+            raise DeliveryError("no sample ID: the receiving server (1.x format) requires one", retryable=False)
         session = await self._get_session()
         body, ctype = self.body_for(report, ctx)
         url = self.url_for(report, ctx)

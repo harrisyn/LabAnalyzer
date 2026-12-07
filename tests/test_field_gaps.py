@@ -245,3 +245,27 @@ async def test_mllp_ack_for_another_message_is_not_taken_as_success():
     assert e.value.retryable and "does not match" in str(e.value)
     await s.close()
     server.close()
+
+
+# --------------------------------------------------------------------------- core-api-v2 contract (legacy format)
+
+
+def test_legacy_timestamps_fit_core_api_naive_column():
+    """core-api-v2 stores ``timestamp`` in ``timestamp without time zone``; asyncpg answers a zone-aware
+    value with "can't subtract offset-naive and offset-aware datetimes" (HTTP 400), the 3 Dec field error."""
+    r = _report()
+    r.observations.append(Observation(code="HGB", value="13", observed_at="2026-12-03T09:58:18+01:00"))
+    body = formats.legacy_json(r, {"received_at": "2026-12-03T09:58:18.695+00:00"})
+    from datetime import datetime
+
+    for ts in [body["timestamp"], *(res["timestamp"] for res in body["results"])]:
+        assert datetime.fromisoformat(ts).tzinfo is None, ts
+
+
+async def test_legacy_result_without_sample_id_is_parked_without_sending(http_server):
+    base, calls, _ = http_server
+    s = HttpSender({**new_destination("http"), "url": base + "/results", "payload_format": "legacy"})
+    with pytest.raises(DeliveryError) as e:
+        await s.send(_report(specimen=""), {})
+    assert not e.value.retryable and calls == []
+    await s.close()
