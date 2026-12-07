@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -16,10 +17,12 @@ from labsync.instance import (
     LOCK_NAME,
     InstanceServer,
     SingleInstance,
+    ask_to_quit,
     ask_to_show,
     end_process,
     pid_alive,
     read_info,
+    stop_running,
 )
 
 HOLDER = """
@@ -172,5 +175,59 @@ def test_info_file_is_json(tmp_path):
         assert data["mode"] == "headless" and data["token"]
         # headless copies have no window to show
         assert ask_to_show(data) is False
+    finally:
+        server.stop()
+
+
+# ---------------------------------------------------------------------- the installer's quit
+
+
+def test_quit_asks_the_running_copy_to_exit(tmp_path):
+    lock = SingleInstance(tmp_path / LOCK_NAME)
+    assert lock.acquire()
+    asked = []
+
+    def on_quit():  # like the app: schedule the shutdown, which releases the lock
+        asked.append(1)
+        threading.Timer(0.3, lock.release).start()
+        return True
+
+    server = InstanceServer(tmp_path, "gui", on_show=lambda: True, on_quit=on_quit)
+    server.start()
+    try:
+        assert stop_running(tmp_path, wait=5) == "stopped"
+        assert asked == [1]
+    finally:
+        server.stop()
+        lock.release()
+
+
+def test_quit_when_nothing_is_running(tmp_path):
+    assert stop_running(tmp_path, wait=1) == "not-running"
+
+
+def test_quit_cli_reports_not_running(tmp_path, capsys):
+    assert app.main(["--home", str(tmp_path), "quit", "--wait", "1"]) == 0
+    assert "not running" in capsys.readouterr().out
+
+
+def test_quit_leaves_an_unresponsive_copy_unless_forced(tmp_path):
+    proc = _holder(tmp_path, with_info=True)  # holds the lock, answers nothing
+    try:
+        assert stop_running(tmp_path, wait=0.5) == "running"
+        assert proc.poll() is None
+        assert stop_running(tmp_path, wait=0.5, force=True) == "stopped"
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_old_copy_without_quit_support_is_not_counted_as_quitting(tmp_path):
+    server = InstanceServer(tmp_path, "gui", on_show=lambda: True)  # no on_quit, like 3.0.0.x
+    server.start()
+    try:
+        assert ask_to_quit(read_info(tmp_path)) is False
     finally:
         server.stop()

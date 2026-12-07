@@ -39,3 +39,48 @@ jobs:
       - run: pytest -q
         env:
           LABSYNC_NO_KEYRING: "1"
+
+  # Builds the Windows installer and checks an upgrade over a running LabSync: setup must close it
+  # without asking, replace the files, and start it again.
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install . pyinstaller
+      - run: pyinstaller packaging/labsync.spec --noconfirm
+      - name: Build installer (unsigned)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          if ((& packaging\windows\sign.ps1 -Check) -ne 'none') { throw "sign.ps1 should find no signing secrets in CI" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.0.1 packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed" }
+      - name: Upgrade over a running copy
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path dist\LabSync-Setup-0.0.1.exe).Path
+          $exe = "$env:ProgramFiles\LabSync\LabSync.exe"
+          function Install([string]$log) {
+            $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+            if ($p.ExitCode -ne 0) { Get-Content $log; throw "setup exited with $($p.ExitCode)" }
+          }
+          Install "$env:RUNNER_TEMP\first.log"
+          Start-Process $exe -ArgumentList '--minimized'
+          Start-Sleep 15
+          $before = @(Get-Process LabSync -ErrorAction SilentlyContinue)
+          if (-not $before) { throw "LabSync did not start" }
+          Install "$env:RUNNER_TEMP\upgrade.log"
+          Get-Content "$env:RUNNER_TEMP\upgrade.log"
+          if ($before | Where-Object { -not $_.HasExited }) { throw "the old LabSync is still running" }
+          Start-Sleep 10
+          if (-not (Get-Process LabSync -ErrorAction SilentlyContinue)) { throw "LabSync was not started again after the upgrade" }
+          $quit = Get-Content "$env:LOCALAPPDATA\LabSync\logs\*.log" -ErrorAction SilentlyContinue | Select-String "quitting at another process's request"
+          if (-not $quit) { Write-Host "::warning::LabSync did not log a clean quit; it was ended by force" }
+          & "$env:ProgramFiles\LabSync\labsync-cli.exe" quit --wait 30
+          if ($LASTEXITCODE -ne 0) { throw "labsync-cli quit failed" }
+          Start-Sleep 5
+          if (Get-Process LabSync -ErrorAction SilentlyContinue) { throw "LabSync did not exit on 'labsync-cli quit'" }

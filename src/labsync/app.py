@@ -5,6 +5,7 @@
     labsync profiles             list supported instrument profiles
     labsync parse FILE --profile sysmex_xn_l   parse a captured byte stream and print JSON
     labsync check-config         validate the configuration file
+    labsync quit                 ask a running LabSync to exit (the installer runs this before upgrading)
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from .instance import (
     end_process,
     pid_alive,
     read_info,
+    stop_running,
 )
 from .logging_setup import configure_logging
 
@@ -86,6 +88,13 @@ def cmd_check(args) -> int:
     return 1 if problems else 0
 
 
+def cmd_quit(args) -> int:
+    state = stop_running(paths.app_home(), wait=args.wait, force=args.force)
+    print({"not-running": "LabSync is not running", "stopped": "LabSync has exited",
+           "running": "LabSync is still running"}[state])
+    return 1 if state == "running" else 0
+
+
 def run_headless(args, server: InstanceServer | None = None) -> int:
     from .engine import Engine
     from .storage.db import Database
@@ -101,6 +110,13 @@ def run_headless(args, server: InstanceServer | None = None) -> int:
     async def main() -> None:
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
+        if server is not None:  # the installer asks a running copy to quit before upgrading
+
+            def request_quit() -> bool:
+                loop.call_soon_threadsafe(stop.set)
+                return True
+
+            server.on_quit = request_quit
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
                 loop.add_signal_handler(sig, stop.set)
@@ -152,6 +168,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--profile", default="generic_astm")
     p.add_argument("--options", help="JSON object of option overrides")
     sub.add_parser("check-config", help="validate the configuration")
+    q = sub.add_parser("quit", help="ask a running LabSync to exit (used by the installer)")
+    q.add_argument("--wait", type=float, default=30, help="seconds to wait for it to exit")
+    q.add_argument("--force", action="store_true", help="end it if it does not exit in time")
     args = parser.parse_args(argv)
 
     if args.home:
@@ -162,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_parse(args)
     if args.command == "check-config":
         return cmd_check(args)
+    if args.command == "quit":
+        return cmd_quit(args)
 
     home = paths.app_home()
     lock = SingleInstance(home / LOCK_NAME)
