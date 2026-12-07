@@ -372,7 +372,7 @@ class Database:
         return stats
 
     def failed_items(self, destination_id: str | None = None, limit: int = 200) -> list[sqlite3.Row]:
-        sql = ("SELECT o.id, o.destination_id, o.attempts, o.last_error, o.last_attempt_at, o.response_code,"
+        sql = ("SELECT o.id, o.report_id, o.destination_id, o.attempts, o.last_error, o.last_attempt_at, o.response_code,"
                " r.specimen_id, r.patient_id, r.device_id, r.received_at FROM outbox o JOIN reports r ON r.id=o.report_id"
                " WHERE o.status='failed'")
         params: list[Any] = []
@@ -387,7 +387,11 @@ class Database:
                        since: str | None = None, include_qc: bool = True) -> list[sqlite3.Row]:
         sql = ("SELECT r.id, r.uuid, r.device_id, r.received_at, r.specimen_id, r.patient_id, r.patient_name,"
                " r.is_qc, r.observation_count, r.abnormal_count,"
-               " (SELECT GROUP_CONCAT(o.status) FROM outbox o WHERE o.report_id=r.id) AS delivery"
+               " (SELECT GROUP_CONCAT(o.status) FROM outbox o WHERE o.report_id=r.id) AS delivery,"
+               # the latest error of a delivery that hasn't gone through (failed, or waiting to retry)
+               " (SELECT o.last_error FROM outbox o WHERE o.report_id=r.id AND o.status!='sent'"
+               "  AND o.last_error IS NOT NULL AND o.last_error!='' ORDER BY o.last_attempt_at DESC LIMIT 1)"
+               " AS delivery_error"
                " FROM reports r WHERE 1=1")
         params: list[Any] = []
         if search:
@@ -405,6 +409,15 @@ class Database:
         sql += " ORDER BY r.received_at DESC, r.id DESC LIMIT ?"
         params.append(limit)
         return self.query(sql, params)
+
+    def failed_outbox_ids(self, report_ids: Iterable[int]) -> list[int]:
+        """Failed deliveries of these results (any destination), for 'Retry failed delivery'."""
+        ids = list(report_ids)
+        if not ids:
+            return []
+        rows = self.query(f"SELECT id FROM outbox WHERE status='failed' AND report_id IN ({','.join('?' * len(ids))})",
+                          ids)
+        return [int(r["id"]) for r in rows]
 
     def report_delivery(self, report_db_id: int) -> list[sqlite3.Row]:
         return self.query(

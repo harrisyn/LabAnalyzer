@@ -51,6 +51,7 @@ def default_config() -> dict[str, Any]:
         "log_level": "INFO",
         "retention_days": 0,
         "theme": "system",
+        "list_text_size": "normal",  # small, normal, large, larger (on top of the screen's scaling)
         "instruments_view": "grid",  # Instruments page: "grid" (cards) or "list"
         "devices": [],
         "destinations": [],

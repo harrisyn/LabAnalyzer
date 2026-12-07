@@ -55,7 +55,18 @@ CARD_PAD = SHADOW + 12  # pass as padding= to a Card.TFrame
 CARD_IMAGE = 240
 TILE_W = 160
 
-_state: dict = {"mode": "light", "images": {}, "created": set(), "callbacks": []}
+_state: dict = {"mode": "light", "images": {}, "created": set(), "callbacks": [], "scale": 1.0, "text": 1.0}
+
+# Size of the text in lists (results, deliveries, messages...), on top of the screen's own scaling
+TEXT_SIZES: dict[str, float] = {"small": 0.9, "normal": 1.0, "large": 1.15, "larger": 1.3}
+TEXT_SIZE_LABELS: dict[str, str] = {"small": "Small", "normal": "Normal", "large": "Large", "larger": "Larger"}
+
+# sv-ttk's named fonts and their sizes in pixels at 100 % (96 dpi). sv-ttk creates them in pixels, which
+# Tk never scales: on a 150 % or 200 % screen list rows and text boxes stayed at 14 px while everything
+# sized in points grew, so table text looked tiny next to the headings and buttons.
+_SV_FONTS = {"SunValleyCaptionFont": 12, "SunValleyBodyFont": 14, "SunValleyBodyStrongFont": 14,
+             "SunValleyBodyLargeFont": 18, "SunValleySubtitleFont": 20, "SunValleyTitleFont": 28,
+             "SunValleyTitleLargeFont": 40, "SunValleyDisplayFont": 68}
 
 
 def palette() -> dict[str, str]:
@@ -72,6 +83,42 @@ def mode() -> str:
 
 def on_change(callback: Callable[[], None]) -> None:
     _state["callbacks"].append(callback)
+
+
+def remove_on_change(callback: Callable[[], None]) -> None:
+    try:
+        _state["callbacks"].remove(callback)
+    except ValueError:
+        pass
+
+
+def scale() -> float:
+    """How much bigger than a 96 dpi screen this one is drawn (1.0 at 100 %, 1.5 at 150 %...)."""
+    return _state["scale"]
+
+
+def text_scale() -> float:
+    """The user's list text size (Settings > Appearance)."""
+    return _state["text"]
+
+
+def px(n: float) -> int:
+    """``n`` pixels at 100 %, in pixels on this screen."""
+    return int(round(n * _state["scale"]))
+
+
+def list_px(n: float) -> int:
+    """Like ``px`` for things that should also follow the list text size (row heights, column widths)."""
+    return int(round(n * _state["scale"] * _state["text"]))
+
+
+def screen_scale(root: tk.Misc) -> float:
+    """Tk's points-to-pixels factor tells us the screen's DPI (on Windows once the process is DPI aware)."""
+    try:
+        # Tk keeps the factor as a rounded pixels-per-mm figure: snap to 5 % steps (1.4985 -> 1.5)
+        return max(1.0, round(float(root.tk.call("tk", "scaling")) / (96 / 72) * 20) / 20)
+    except (tk.TclError, ValueError):
+        return 1.0
 
 
 # ---------------------------------------------------------------------------- system mode
@@ -205,7 +252,7 @@ def _keep(key: str, factory):
 # ---------------------------------------------------------------------------- fonts
 
 
-def _fonts(root: tk.Misc) -> dict[str, tuple]:
+def _family(root: tk.Misc) -> str:
     families = set(tkfont.families(root))
     for candidate in ("Segoe UI Variable Text", "Segoe UI", "SF Pro Text", "Inter", "Cantarell", "Noto Sans",
                       "DejaVu Sans"):
@@ -214,8 +261,17 @@ def _fonts(root: tk.Misc) -> dict[str, tuple]:
             break
     else:
         family = tkfont.nametofont("TkDefaultFont").actual("family")
+    return family
+
+
+def _fonts(root: tk.Misc) -> dict[str, tuple]:
+    families = set(tkfont.families(root))
+    family = _family(root)
     display = "Segoe UI Variable Display" if "Segoe UI Variable Display" in families else family
+    t = _state["text"]
     return {
+        # Lists: in points (so they follow the screen's scaling) and the user's text size
+        "table": (family, max(8, int(round(10 * t)))), "table_head": (family, max(8, int(round(9.5 * t)))),
         "body": (family, 10), "small": (family, 9), "strong": (family, 10, "bold"), "section": (family, 11, "bold"),
         "title": (display, 18, "bold"), "big": (display, 22, "bold"), "brand": (display, 13, "bold"),
         "mono": ("Cascadia Mono" if "Cascadia Mono" in families else "TkFixedFont", 9),
@@ -225,12 +281,34 @@ def _fonts(root: tk.Misc) -> dict[str, tuple]:
 FONTS: dict[str, tuple] = {}
 
 
+def _scale_sv_fonts(root: tk.Misc) -> None:
+    """Re-size sv-ttk's pixel fonts for this screen, and give them a family that exists here."""
+    families = set(tkfont.families(root))
+    fallback = _family(root)
+    for name, size in _SV_FONTS.items():
+        try:
+            f = tkfont.nametofont(name, root=root)
+        except tk.TclError:  # sv-ttk isn't installed
+            continue
+        try:
+            if f.cget("family") not in families:
+                f.configure(family=fallback)
+            f.configure(size=-px(size))
+        except tk.TclError:
+            pass
+
+
 # ---------------------------------------------------------------------------- apply
 
 
-def apply(root: tk.Tk, requested: str = "system") -> str:
-    """Switch to light, dark or the system's mode. Returns the mode in use."""
+def apply(root: tk.Tk, requested: str = "system", text_size: str | None = None) -> str:
+    """Switch to light, dark or the system's mode. Returns the mode in use.
+
+    ``text_size`` (small, normal, large, larger) sets the list text size; None keeps the current one."""
     _state["mode"] = resolve(requested)
+    _state["scale"] = screen_scale(root)
+    if text_size is not None:
+        _state["text"] = TEXT_SIZES.get(text_size, 1.0)
     p = palette()
     try:
         import sv_ttk
@@ -252,6 +330,7 @@ def apply(root: tk.Tk, requested: str = "system") -> str:
         root.tk.call("bind", root.winfo_class(), "<<ThemeChanged>>", "")
     except tk.TclError:
         pass
+    _scale_sv_fonts(root)
     FONTS.update(_fonts(root))
     style = ttk.Style(root)
     root.configure(background=p["bg"])
@@ -304,8 +383,11 @@ def apply(root: tk.Tk, requested: str = "system") -> str:
 
     # Lists sit flush on cards: no field border, flat headings with a hairline underneath
     style.layout("Treeview", [("Treeview.treearea", {"sticky": "nsew"})])
+    # Row text and height follow the screen's DPI and the list text size, like the rest of the window
+    row_font = tkfont.Font(root=root, font=FONTS["table"])
     style.configure("Treeview", background=p["surface"], fieldbackground=p["surface"], foreground=p["text"],
-                    rowheight=30, borderwidth=0, relief="flat")
+                    font=FONTS["table"], rowheight=row_font.metrics("linespace") + list_px(12), borderwidth=0,
+                    relief="flat")
     style.map("Treeview", background=[("selected", p["accent_soft"])], foreground=[("selected", p["text"])])
     head = _keep("heading", lambda: _heading(p["surface"], p["border"], (TILE_W, 48)))
     head_hover = _keep("heading-hover", lambda: _heading(p["surface2"], p["border"], (TILE_W, 48)))
@@ -314,7 +396,8 @@ def apply(root: tk.Tk, requested: str = "system") -> str:
         ("Treeheading.padding", {"sticky": "nsew", "children": [
             ("Treeheading.image", {"side": "right", "sticky": ""}),
             ("Treeheading.text", {"sticky": "we"})]})]})])
-    style.configure("Treeview.Heading", font=FONTS["small"], foreground=p["muted"], padding=(10, 7),
+    # left padding small enough that heading text lines up with the cells below it
+    style.configure("Treeview.Heading", font=FONTS["table_head"], foreground=p["muted"], padding=(px(5), px(7)),
                     background=p["surface"])
     style.map("Treeview.Heading", foreground=[("active", p["text"])], background=[("active", p["surface2"])])
 
