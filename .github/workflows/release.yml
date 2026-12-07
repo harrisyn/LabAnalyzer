@@ -71,15 +71,45 @@ jobs:
           "$CLI" --version
           "$CLI" profiles > /dev/null
 
+      # Authenticode signing, so Windows shows the publisher instead of "Unknown publisher".
+      # Optional: with none of these secrets set, the build is unsigned exactly as before.
+      # packaging/windows/sign.ps1 explains each method and the secrets it needs.
       - name: Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ secrets.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ secrets.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ secrets.ARTIFACT_SIGNING_PROFILE }}
+          ESIGNER_USERNAME: ${{ secrets.ESIGNER_USERNAME }}
+          ESIGNER_PASSWORD: ${{ secrets.ESIGNER_PASSWORD }}
+          ESIGNER_CREDENTIAL_ID: ${{ secrets.ESIGNER_CREDENTIAL_ID }}
+          ESIGNER_TOTP_SECRET: ${{ secrets.ESIGNER_TOTP_SECRET }}
+          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
           if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
             if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
             $env:PATH += ";${env:ProgramFiles(x86)}\Inno Setup 6"
           }
-          iscc /DAppVersion=$env:VERSION packaging\windows\installer.iss
+          $sign = "$PWD\packaging\windows\sign.ps1"
+          $method = & $sign -Check
+          $isccArgs = @("/DAppVersion=$env:VERSION")
+          if ($method -ne 'none') {
+            Write-Host "Signing with $method"
+            & $sign dist\LabSync\LabSync.exe dist\LabSync\labsync-cli.exe
+            if (-not $?) { throw "signing failed" }
+            # Inno Setup signs the setup and its uninstaller through this command ($f = the file).
+            $isccArgs += "/DSignBuild"
+            $isccArgs += "/Slabsync=powershell.exe -NoProfile -ExecutionPolicy Bypass -File `$q$sign`$q `$f"
+          } else {
+            Write-Host "::warning::Windows code signing is not configured; the installer will show 'Unknown publisher'."
+          }
+          iscc @isccArgs packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed" }
           if (-not (Test-Path "dist\LabSync-Setup-$env:VERSION.exe")) { throw "installer missing" }
 
       - name: macOS disk image

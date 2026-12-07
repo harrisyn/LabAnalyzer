@@ -82,6 +82,7 @@ class MainWindow:
         self.nav: dict[str, ttk.Button] = {}
         self.current = "Instruments"
         self._show_requests: queue.SimpleQueue[threading.Event] = queue.SimpleQueue()
+        self._quit_requested = threading.Event()
 
         root.title(self.cfg.get("app_name", "LabSync"))
         root.geometry("1320x800")
@@ -104,6 +105,9 @@ class MainWindow:
         self.tray = Tray(str(paths.resource_path("icon.png")), "LabSync", self.show,
                          lambda: self.root.after(0, self.quit))  # menu runs on the tray thread
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        # Windows sign-out, shutdown and the installer's Restart Manager send WM_QUERYENDSESSION,
+        # which Tk turns into WM_SAVE_YOURSELF. Quit for real then; closing only hides to the tray.
+        root.protocol("WM_SAVE_YOURSELF", lambda: self.root.after(0, self.quit))
         if sys.platform == "darwin":
             root.createcommand("tk::mac::ReopenApplication", self.show)
             root.createcommand("tk::mac::Quit", self.quit)
@@ -438,6 +442,10 @@ class MainWindow:
     # ================================================================== refresh
     def _poll_events(self) -> None:
         if self.quitting:
+            return
+        if self._quit_requested.is_set():  # the installer is about to replace our files
+            log.info("quitting at another process's request (installer or labsync quit)")
+            self.quit()
             return
         while True:  # LabSync was launched again: come to the front
             try:
@@ -1226,6 +1234,11 @@ class MainWindow:
         self._show_requests.put(done)
         return done.wait(timeout)
 
+    def request_quit(self) -> bool:
+        """Called from another thread (the installer runs ``labsync-cli quit``): exit cleanly."""
+        self._quit_requested.set()
+        return True
+
     def on_close(self) -> None:
         if self.cfg.get("minimize_to_tray", True) and (self.tray.available or sys.platform == "darwin"):
             if sys.platform == "darwin":
@@ -1285,6 +1298,7 @@ def run(mgr: ConfigManager, minimized: bool = False, instance=None) -> int:
         root.withdraw() if window.tray.available or sys.platform == "darwin" else root.iconify()
     if instance is not None:  # a second launch brings this window forward instead of failing
         instance.on_show = window.request_show
+        instance.on_quit = window.request_quit
         instance.start()
     log.info("LabSync %s started (data folder %s, process %s)", __version__, paths.app_home(), os.getpid())
     try:
