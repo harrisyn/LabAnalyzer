@@ -11,6 +11,7 @@ import copy
 import csv
 import logging
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -80,6 +81,7 @@ class MainWindow:
         self.pages: dict[str, ttk.Frame] = {}
         self.nav: dict[str, ttk.Button] = {}
         self.current = "Instruments"
+        self._show_requests: queue.SimpleQueue[threading.Event] = queue.SimpleQueue()
 
         root.title(self.cfg.get("app_name", "LabSync"))
         root.geometry("1320x800")
@@ -437,6 +439,17 @@ class MainWindow:
     def _poll_events(self) -> None:
         if self.quitting:
             return
+        while True:  # LabSync was launched again: come to the front
+            try:
+                done = self._show_requests.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self._bring_to_front()
+            except tk.TclError:
+                log.exception("could not show the window")
+            else:
+                done.set()
         changed_devices = False
         try:
             for _ in range(500):
@@ -1185,7 +1198,33 @@ class MainWindow:
                                              f"Data folder: {paths.app_home()}", parent=self.root)
 
     def show(self) -> None:
-        self.root.after(0, lambda: (self.root.deiconify(), self.root.lift(), self.root.focus_force()))
+        self.root.after(0, self._bring_to_front)
+
+    def _bring_to_front(self) -> None:
+        if self.quitting:
+            return
+        self.root.deiconify()
+        if self.root.state() == "iconic":
+            self.root.state("normal")
+        self.root.lift()
+        # Windows won't raise a window over the active app on request; a brief topmost does.
+        try:
+            self.root.attributes("-topmost", True)
+            self.root.after(300, lambda: self.root.attributes("-topmost", False))
+        except tk.TclError:
+            pass
+        self.root.focus_force()
+
+    def request_show(self, timeout: float = 2.5) -> bool:
+        """Called from another thread when LabSync is launched again: show this window.
+
+        Returns once the main loop has actually shown it, or False if the window is not responding.
+        """
+        if self.quitting:
+            return False
+        done = threading.Event()
+        self._show_requests.put(done)
+        return done.wait(timeout)
 
     def on_close(self) -> None:
         if self.cfg.get("minimize_to_tray", True) and (self.tray.available or sys.platform == "darwin"):
@@ -1223,7 +1262,7 @@ def _open_path(path) -> None:
         messagebox.showerror("LabSync", f"Could not open {path}: {exc}")
 
 
-def run(mgr: ConfigManager, minimized: bool = False) -> int:
+def run(mgr: ConfigManager, minimized: bool = False, instance=None) -> int:
     cfg = mgr.data
     db = Database(paths.database_file())
     engine = Engine(cfg, db)
@@ -1244,10 +1283,15 @@ def run(mgr: ConfigManager, minimized: bool = False) -> int:
         engine.call(engine.start())
     if minimized or cfg.get("start_minimized", False):
         root.withdraw() if window.tray.available or sys.platform == "darwin" else root.iconify()
-    log.info("LabSync %s started (data folder %s)", __version__, paths.app_home())
+    if instance is not None:  # a second launch brings this window forward instead of failing
+        instance.on_show = window.request_show
+        instance.start()
+    log.info("LabSync %s started (data folder %s, process %s)", __version__, paths.app_home(), os.getpid())
     try:
         root.mainloop()
     finally:
+        if instance is not None:
+            instance.stop()
         if not window.quitting:
             window.engine.shutdown_thread()
         db.close()

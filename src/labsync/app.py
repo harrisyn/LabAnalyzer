@@ -16,38 +16,23 @@ import logging
 import os
 import signal
 import sys
+import threading
 from pathlib import Path
 
 from . import __version__, paths
 from .config import ConfigManager, validate
+from .instance import (
+    LOCK_NAME,
+    InstanceServer,
+    SingleInstance,
+    ask_to_show,
+    end_process,
+    pid_alive,
+    read_info,
+)
 from .logging_setup import configure_logging
 
 log = logging.getLogger("labsync")
-
-
-class SingleInstance:
-    """Advisory lock so two copies never fight over the same ports and database."""
-
-    def __init__(self, path: Path):
-        self.path = path
-        self.fh = None
-
-    def acquire(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.fh = open(self.path, "a+")  # noqa: SIM115 - held for the process lifetime
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                self.fh.seek(0)
-                msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return False
-        return True
 
 
 def _load(args) -> tuple[ConfigManager, dict]:
@@ -101,7 +86,7 @@ def cmd_check(args) -> int:
     return 1 if problems else 0
 
 
-def run_headless(args) -> int:
+def run_headless(args, server: InstanceServer | None = None) -> int:
     from .engine import Engine
     from .storage.db import Database
 
@@ -125,13 +110,19 @@ def run_headless(args) -> int:
         await stop.wait()
         await engine.stop()
 
-    log.info("LabSync %s starting headless (config %s)", __version__, mgr.path)
-    asyncio.run(main())
-    db.close()
+    log.info("LabSync %s starting headless (config %s, process %s)", __version__, mgr.path, os.getpid())
+    if server is not None:
+        server.start()
+    try:
+        asyncio.run(main())
+    finally:
+        if server is not None:
+            server.stop()
+        db.close()
     return 0
 
 
-def run_gui(args) -> int:
+def run_gui(args, server: InstanceServer | None = None) -> int:
     try:
         from .gui.main_window import run
     except ImportError as exc:  # tkinter missing (some Linux Pythons)
@@ -139,7 +130,7 @@ def run_gui(args) -> int:
         return 2
     mgr, cfg = _load(args)
     configure_logging(paths.log_dir(), cfg.get("log_level", "INFO"), console=not getattr(sys, "frozen", False))
-    return run(mgr, minimized=args.minimized)
+    return run(mgr, minimized=args.minimized, instance=server)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -172,25 +163,114 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check-config":
         return cmd_check(args)
 
-    lock = SingleInstance(paths.app_home() / "labsync.lock")
+    home = paths.app_home()
+    lock = SingleInstance(home / LOCK_NAME)
     if not lock.acquire():
-        msg = "LabSync is already running for this data folder."
-        if args.headless:
-            print(msg, file=sys.stderr)
-        else:
-            try:
-                import tkinter
-                from tkinter import messagebox
+        rc = _already_running(lock, home, args)
+        if rc is not None:
+            return rc
+    server = InstanceServer(home, "headless" if args.headless else "gui")
+    try:
+        rc = run_headless(args, server) if args.headless else run_gui(args, server)
+    finally:
+        lock.release()
+    if argv is None:
+        _exit_watchdog(rc)
+    return rc
 
-                root = tkinter.Tk()
-                root.withdraw()
-                messagebox.showinfo("LabSync", msg)
-                root.destroy()
-            except Exception:
-                print(msg, file=sys.stderr)
+
+def _already_running(lock: SingleInstance, home: Path, args) -> int | None:
+    """Another process holds this data folder. Return an exit code, or None once we hold the lock.
+
+    The OS drops the lock when its owner dies, so the holder is a live process. Usually it is a
+    copy hidden in the tray (it starts minimised at sign-in), which we ask to show itself.
+    """
+    info: dict = {}
+    for _ in range(12):  # the holder may still be starting up, or just finishing a quit
+        info = read_info(home)
+        pid = info.get("pid")
+        if isinstance(pid, int) and pid_alive(pid):
+            break
+        if lock.acquire_retrying(0.25):
+            return None
+    pid = info.get("pid") if isinstance(info.get("pid"), int) and pid_alive(info["pid"]) else None
+    mode = info.get("mode")
+
+    if not args.headless and mode == "gui" and ask_to_show(info):
+        return 0  # the running copy is now in front; nothing else to do
+
+    since = f", started {info['started']}" if info.get("started") else ""
+    if args.headless:
+        where = f" (process {pid}{since})" if pid else ""
+        print(f"LabSync is already running for this data folder{where}: {home}", file=sys.stderr)
         return 3
-    return run_headless(args) if args.headless else run_gui(args)
+    if pid is None:
+        _tell("LabSync is already running for this data folder, but it could not be brought to the front.\n\n"
+              "Look for the LabSync icon behind the ^ arrow next to the clock, or end LabSync.exe "
+              "in Task Manager (Ctrl+Shift+Esc) and start LabSync again.")
+        return 3
+    if mode == "headless":
+        question = (f"LabSync is running in the background without a window (process {pid}{since}).\n\n"
+                    "Stop it and open the desktop app instead?")
+    else:
+        question = (f"LabSync is already running for this data folder (process {pid}{since}), "
+                    "but it is not responding.\n\nEnd it and start LabSync again? "
+                    "Results that were waiting to be sent are kept.")
+    if not _ask(question):
+        return 3
+    log.warning("ending unresponsive LabSync process %s at the user's request", pid)
+    if end_process(pid) and lock.acquire_retrying(10):
+        return None
+    _tell(f"LabSync could not end process {pid}. End LabSync.exe in Task Manager (Ctrl+Shift+Esc) "
+          "and start LabSync again.")
+    return 3
 
+
+def _tell(message: str) -> None:
+    try:
+        import tkinter
+        from tkinter import messagebox
+
+        root = tkinter.Tk()
+        root.withdraw()
+        messagebox.showinfo("LabSync", message, parent=root)
+        root.destroy()
+    except Exception:
+        print(message, file=sys.stderr)
+
+
+def _ask(message: str) -> bool:
+    try:
+        import tkinter
+        from tkinter import messagebox
+
+        root = tkinter.Tk()
+        root.withdraw()
+        answer = messagebox.askyesno("LabSync", message, icon="warning", parent=root)
+        root.destroy()
+        return bool(answer)
+    except Exception:
+        print(message, file=sys.stderr)
+        return False
+
+
+def _exit_watchdog(rc: int, grace: float = 20.0) -> None:
+    """Make sure a quit really ends the process.
+
+    The window and tray are gone by now. If a worker thread is stuck in a blocking call (a serial
+    read, a network send), the interpreter would wait for it forever: an invisible LabSync that
+    still holds the data folder, so the next start says "already running". Give a clean exit a
+    little time, then leave regardless; everything worth keeping is already on disk.
+    """
+
+    def force() -> None:
+        log.warning("LabSync did not exit cleanly within %.0fs; forcing exit", grace)
+        logging.shutdown()
+        os._exit(rc)
+
+    timer = threading.Timer(grace, force)
+    timer.daemon = True
+    timer.start()
 
 if __name__ == "__main__":
     raise SystemExit(main())

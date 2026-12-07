@@ -43,7 +43,7 @@ It runs as a desktop app on Windows and macOS (and headless on any OS).
   is private to the user, XML is parsed with entity expansion disabled, and analyzers can be restricted to
   an IP allow-list.
 - **Operations**: live instrument status, results browser with search, delivery queue with retry, raw message
-  viewer (text and hex), rolling logs, single-instance guard, tray icon on Windows, auto-start, and a
+  viewer (text and hex), rolling logs, single-instance guard (launching LabSync again brings the running window forward, or offers to end a copy that has stopped responding), tray icon on Windows, auto-start, and a
   checksum-verified updater. Tray alerts (also logged as `ALERT:`) when results are parked as failed, when a
   destination has refused or been unreachable for 15 minutes, and when an instrument has sent nothing for
   the time set in its extra options, e.g. `{"silence_alert_minutes": 120}`.
