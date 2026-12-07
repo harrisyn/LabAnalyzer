@@ -3,6 +3,13 @@ name: Release
 # Push a tag like v2.0.0 (or run manually with a version) to build the Windows
 # installer and the macOS disk image and publish them with a SHA256SUMS file.
 # The in-app updater refuses any download that is not listed in SHA256SUMS.
+#
+# Windows is required; macOS is best effort. GitHub's hosted macOS runners are
+# sometimes out of capacity ("job was not acquired by Runner"), so a macOS
+# failure must not hold back the Windows release. When that happens the run
+# still shows red, the release notes say the disk image is missing, and
+# "Re-run failed jobs" on the same run later builds macOS and adds it to the
+# same release.
 on:
   push:
     tags: ["v*"]
@@ -56,6 +63,7 @@ jobs:
           - os: macos-latest
             artifact: macos
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -151,19 +159,45 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [version, build]
+    needs: [version, test, build]
+    # Publish whatever built, as long as the tests passed; the Windows installer is
+    # checked below. `!cancelled()` still stops it when the whole run is cancelled.
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.test.result == 'success' }}
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: out
           merge-multiple: true
+      - name: Check platforms
+        shell: bash
+        run: |
+          ls -l out || true
+          if [ ! -f "out/LabSync-Setup-$VERSION.exe" ]; then
+            echo "::error::The Windows installer did not build, so nothing is published."
+            exit 1
+          fi
+          {
+            echo "Built from ${GITHUB_SHA::7} by [this run]($RUN_URL)."
+            if [ ! -f "out/LabSync-$VERSION.dmg" ]; then
+              echo "::warning::The macOS disk image did not build; publishing Windows only. Re-run the failed jobs of this run to add it."
+              echo
+              echo "> **macOS:** the disk image is not in this release yet because its build did not finish. Re-running the failed jobs of the run above adds it here."
+            fi
+          } > notes.md
+          cat notes.md
       - name: Checksums
         working-directory: out
-        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+        run: sha256sum LabSync-* > SHA256SUMS && cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.version.outputs.version }}
+          # Tag the commit that was built. Without this, a manual run tags the default branch.
+          target_commitish: ${{ github.sha }}
           name: LabSync ${{ needs.version.outputs.version }}
+          body_path: notes.md
           generate_release_notes: true
           files: out/*
