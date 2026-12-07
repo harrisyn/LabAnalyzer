@@ -89,3 +89,45 @@ Everything uses the header `X-Device-Key`:
 | `POST {url}/device-gateway/lab-results` | Analyzer results in the LabSync 1.x JSON shape, with `Idempotency-Key` = the report id |
 
 A refused key (401/403) never parks results or images: they stay queued and go once a new setup code is entered.
+
+## Bundled: ERPNext Healthcare
+
+`labsync.plugins.erpnext` writes analyzer results into **Lab Tests** of the Frappe `healthcare` app (Marley
+Health) on ERPNext, through Frappe's REST API. It sends results only; orders still start in ERPNext.
+
+1. In ERPNext pick (or create) the user LabSync acts as. It needs read and write on **Lab Test** and read on
+   **Lab Test Template** (submit too, if LabSync should submit). Open that user, **Settings > API Access >
+   Generate Keys**, and copy the API key and secret.
+2. In LabSync open **Settings > Integrations**, turn on **ERPNext Healthcare**, enter the site address
+   (`https://erp.example.org`), the key and the secret (both go to the credential store), and save.
+3. Add a destination of type **ERPNext Healthcare** under **Delivery** and use **Test**: it shows the ERPNext
+   user it is connected as.
+
+How a result finds its place:
+
+- **The Lab Test.** The sample barcode is looked up as a Lab Test name or in the Lab Test's barcode field
+  (`sample`, the Sample Collection, by default; set a custom field's name if your labels carry another number).
+  ERPNext puts every test of one patient's sample type in the same Sample Collection, so one barcode can fill
+  several Lab Tests. With **No barcode match: use the patient's draft Lab Tests** on, the analyzer's patient ID
+  is tried as the ERPNext Patient ID.
+- **The row.** Each analyzer result goes into the `normal_test_items` row whose test or event name matches the
+  analyzer's code or test name, or, for a one-row template, the template's **Lab Test Code**. Case, spaces and
+  punctuation are ignored. Anything else needs a line in the **Code map**: `WBC = White Blood Cell Count`.
+  Abnormal flags go in the row's comment (`Flag: H`) unless someone wrote their own comment there.
+- **Saving.** Each draft is saved with its whole result table and the `modified` stamp it was read with, so a
+  technician's edit in between is never overwritten (ERPNext refuses, and LabSync reads the Lab Test again).
+  `result_date` is set to the result's local date (`YYYY-MM-DD`). **Submit the Lab Test once every result is
+  in** is off by default, so results are reviewed and submitted in ERPNext.
+
+| Situation | What LabSync does |
+|---|---|
+| Wrong key/secret, missing permission (401/403), wrong address (404), 5xx, 429, network/TLS | Keeps the result queued and retries with backoff |
+| No Lab Test for the barcode yet | Retries that sample only (the rest of the queue still goes) for 24 hours, then parks it |
+| Lab Test changed while saving (TimestampMismatchError) | Retries; the next try reads the Lab Test again |
+| Same result sent again | Writes nothing; delivered |
+| Lab Test already submitted with the same values | Delivered; with other values: parked ("cancel and amend it in ERPNext") |
+| No result matches any row | Parked, naming the codes and the Lab Test's rows, so the code map can be completed |
+
+Written against the healthcare app's `develop` branch (December 2026) and Frappe v15's `/api/resource`
+API. Descriptive, sensitivity and organism tables, and the newer Observation / Diagnostic Report flow, are
+not filled.

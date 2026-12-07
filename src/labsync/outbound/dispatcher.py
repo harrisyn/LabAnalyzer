@@ -152,7 +152,7 @@ class DestinationWorker:
             if not self.last_error:
                 self.error_since = time.monotonic()
             self.last_error = str(exc)
-            self._halt_batch = exc.retryable
+            self._halt_batch = exc.halt
             attempts = int(row["attempts"]) + 1
             if not exc.retryable or (self.max_attempts and attempts >= self.max_attempts):
                 self.db.mark_failed(row["outbox_id"], str(exc), exc.status)

@@ -262,7 +262,7 @@ def test_config_manager_migrates_and_keeps_secrets_out_of_the_file(tmp_path):
     assert mgr.migrated_from == 1 and (tmp_path / "config.v1.backup.json").exists()
     assert cfg["destinations"][0]["auth"]["api_key"] == "secret"
     on_disk = path.read_text()
-    assert "secret" not in on_disk and "__keyring__" in on_disk
+    assert '"secret"' not in on_disk and "__keyring__" in on_disk
     again = ConfigManager(path, secrets).load()
     assert again["destinations"][0]["auth"]["api_key"] == "secret"
 
