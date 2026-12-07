@@ -110,8 +110,10 @@ class DestinationWorker:
             message = str(exc)
             if message != self.last_error:
                 self.store.log_event("warning", f"{self.destination.name}: {message}. Images are kept and will be sent when it's back.")
-            self.last_error = message
+            # Rows go back to pending before the error is published, so anyone who sees the error
+            # (the GUI, a status check-in) also sees the images waiting, never still "sending".
             self.store.release_sending(self.destination.id, self.paused_until, message)
+            self.last_error = message
             logger.warning("%s unreachable (%s); pausing %ss", self.destination.id, message, wait)
             return False
         except Exception as exc:
