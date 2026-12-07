@@ -218,7 +218,13 @@ class AstmHandler(ProtocolHandler):
             msg.meta["records"] = len(records)
             if i > 0:
                 msg.meta["same_transmission_as_previous"] = True
-            await self.emit(msg)
+            try:
+                await self.emit(msg)
+            except Exception:
+                # ASTM has already ACKed every frame; the engine keeps a copy on disk. Carry on with
+                # the other messages of this transmission instead of dropping them too.
+                self.log.exception("[%s] message %d of the transmission was not stored", self.ctx.device_name, i + 1)
+                continue
             if msg.queries and self.answer_queries:
                 self._pending_queries.extend(msg.queries)
         if self._pending_queries:

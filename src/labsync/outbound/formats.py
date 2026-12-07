@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import csv
 import io
-from datetime import UTC, datetime
+from datetime import date, datetime
 from typing import Any
 
 from .. import __version__
@@ -18,10 +18,11 @@ def aware_ts(value: Any) -> str:
     """Return an ISO 8601 date-time that always carries a UTC offset.
 
     Instruments send local clock times with no zone (ASTM/HL7 ``YYYYMMDDHHMMSS``), which the
-    parsers keep as naive ISO strings. Receivers that store them in a time-zone-aware column
-    (PostgreSQL ``timestamptz``) reject naive values, so a naive time is read as this
-    computer's local time and given its offset. Dates without a time and text that is not a
-    date are returned unchanged; an empty value stays empty."""
+    parsers keep as naive ISO strings. The LabSync JSON and FHIR formats promise an unambiguous
+    instant (FHIR requires the offset whenever a time is present), so a naive time is read as
+    this computer's local time and given its offset. The legacy format does the opposite (see
+    ``local_naive_ts``). Dates without a time and text that is not a date are returned
+    unchanged; an empty value stays empty."""
     if value in (None, ""):
         return ""
     if isinstance(value, datetime):
@@ -39,16 +40,36 @@ def aware_ts(value: Any) -> str:
     return dt.isoformat()
 
 
-def _ts_or(value: Any, fallback: Any) -> str:
-    """``aware_ts(value)`` when it is a full date-time, otherwise ``aware_ts(fallback)``."""
+def iso_date_or_none(value: Any) -> str | None:
+    """A calendar date as ``YYYY-MM-DD``, or ``None``.
+
+    Instruments send birth dates that are empty, partial ("1980"), placeholders ("00000000") or
+    full time stamps. A receiver with a ``date`` column rejects anything but a real date (an empty
+    string included), which fails the whole result, so send null rather than pass them through."""
+    text = str(value or "").strip()
+    if len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def local_naive_ts(value: Any) -> str:
+    """A full date-time as this computer's local wall-clock time with no offset, the way 1.x sent it.
+
+    The 1.x receiver (core-api-v2 ``lab_analyzer_results``) stores the top-level ``timestamp`` in a
+    PostgreSQL ``timestamp without time zone`` column. asyncpg refuses a zone-aware value there
+    ("can't subtract offset-naive and offset-aware datetimes", answered as HTTP 400), so the legacy
+    payload must never carry an offset. A time that has one is converted to local time first."""
     out = aware_ts(value)
-    if out and ("T" in out or " " in out):
-        try:
-            datetime.fromisoformat(out)
-            return out
-        except ValueError:
-            pass
-    return aware_ts(fallback)
+    if not out or ("T" not in out and " " not in out):
+        return ""
+    try:
+        dt = datetime.fromisoformat(out)
+    except ValueError:
+        return ""
+    return dt.astimezone().replace(tzinfo=None).isoformat()
 
 
 def _clean(d: dict[str, Any]) -> dict[str, Any]:
@@ -111,22 +132,27 @@ def legacy_json(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
             "value": num if num is not None and not o.value.strip().startswith(("<", ">")) else o.value,
             "unit": o.units,
             "flags": ",".join(o.flags),
-            # Must be a full, zone-aware date-time: the receiving server stores it in a timestamptz column.
-            "timestamp": _ts_or(o.observed_at, ctx.get("received_at")),
+            # A full local date-time with no offset, as 1.x sent it; a bare date falls back to the received time.
+            "timestamp": local_naive_ts(o.observed_at) or local_naive_ts(ctx.get("received_at")),
             "sequence": str(o.sequence),
         })
     return {
         "instance_id": ctx.get("instance_id", ""),
         "analyzer_type": ctx.get("legacy_analyzer_type") or ctx.get("model") or ctx.get("device_name", ""),
-        "timestamp": datetime.now(UTC).isoformat(),
+        # Naive local time (the server column has no time zone). The time LabSync received the result,
+        # not the time of this attempt: the server shows the newest row per sample by this value, so a
+        # delayed retry of an earlier run must not overtake a rerun that was delivered first.
+        "timestamp": local_naive_ts(ctx.get("received_at")) or datetime.now().isoformat(),
         "patient": {
             "db_id": ctx.get("report_db_id"),
             "patient_id": p.id or s.id,
             "sample_id": s.id,
             "name": p.name.full,
-            "dob": p.birth_date,
+            "dob": iso_date_or_none(p.birth_date),  # 1.x sent null when unknown, never ""
             "sex": p.sex,
             "physician": p.physician,
+            # core-api-v2 reads this to keep QC runs off patients' orders; older servers ignore it.
+            "is_qc": report.is_qc,
         },
         "results": results,
     }

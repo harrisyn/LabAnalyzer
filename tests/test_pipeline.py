@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+from datetime import datetime as _dt
 
 import pytest
 from aiohttp import web
@@ -325,8 +326,6 @@ def test_cli_parse_and_profiles(tmp_path, capsys):
 # --------------------------------------------------------------------------- timestamps
 
 def _has_offset(value: str) -> bool:
-    from datetime import datetime as _dt
-
     return _dt.fromisoformat(value).tzinfo is not None
 
 
@@ -342,7 +341,7 @@ def test_aware_ts():
 
 
 def test_outbound_timestamps_are_zone_aware():
-    """Servers with timestamptz columns reject naive times (HTTP 400 from asyncpg)."""
+    """JSON and FHIR carry offsets; the legacy payload matches core-api-v2's naive timestamp column."""
     from labsync.outbound import formats
 
     r = _report()
@@ -352,10 +351,12 @@ def test_outbound_timestamps_are_zone_aware():
     ctx = {"received_at": "2026-12-03T09:58:18.695+00:00", "instance_id": "I1"}
 
     legacy = formats.legacy_json(r, ctx)
-    assert _has_offset(legacy["timestamp"])
+    local_received = _dt.fromisoformat(ctx["received_at"]).astimezone().replace(tzinfo=None).isoformat()
+    assert legacy["timestamp"] == local_received  # received time, not send time, and no offset
     for res in legacy["results"]:  # no observed time, a naive time, and a bare date
-        assert _has_offset(res["timestamp"]), res
-    assert legacy["results"][2]["timestamp"] == "2026-12-03T09:58:18.695000+00:00"  # date only: falls back
+        assert not _has_offset(res["timestamp"]), res
+    assert legacy["results"][1]["timestamp"] == "2026-12-03T09:58:18"
+    assert legacy["results"][2]["timestamp"] == local_received  # date only: falls back
 
     body = formats.labsync_json(r, ctx)
     assert _has_offset(body["received_at"]) and _has_offset(body["specimen"]["collected_at"])

@@ -12,6 +12,7 @@ import contextlib
 import ipaddress
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -74,6 +75,7 @@ class DeviceRunner:
         self._server: asyncio.base_events.Server | None = None
         self._conns: set[asyncio.Task] = set()
         self._stopping = False
+        self.last_message_monotonic = 0.0
         allowed = self.transport.get("allowed_peers") or []
         self._allowed = [ipaddress.ip_network(a, strict=False) for a in allowed if str(a).strip()]
 
@@ -84,6 +86,7 @@ class DeviceRunner:
         self.on_status(self.status)
 
     def note_message(self) -> None:
+        self.last_message_monotonic = time.monotonic()
         self.status.messages += 1
         self.status.last_message_at = datetime.now(UTC).isoformat(timespec="seconds")
         self.on_status(self.status)
@@ -182,7 +185,10 @@ class DeviceRunner:
         host = self.transport.get("host") or "0.0.0.0"
         port = int(self.transport.get("port", 5000))
         try:
-            self._server = await asyncio.start_server(self._accept, host, port, reuse_address=True)
+            # reuse_address is left to asyncio (on for POSIX, off for Windows). On Windows, SO_REUSEADDR lets a
+            # second program (an old 1.x LabSync, another LIS agent) bind the same port without an error,
+            # and the instrument's connections then go to whichever one Windows picks.
+            self._server = await asyncio.start_server(self._accept, host, port)
         except OSError as exc:
             self.status.errors += 1
             self._set("error", f"cannot listen on {host}:{port}: {exc.strerror or exc}")
@@ -315,14 +321,33 @@ class DeviceRunner:
                 await asyncio.sleep(2)
 
 
+KEEPALIVE_IDLE = 60  # seconds of silence before the first probe
+KEEPALIVE_INTERVAL = 10
+KEEPALIVE_COUNT = 6
+
+
 def _enable_keepalive(writer: asyncio.StreamWriter) -> None:
+    """Notice a peer that vanished without closing (power cut, reboot, cable pulled) in about two
+    minutes instead of the OS default of two hours, during which the device shows as connected and
+    a server-side slot stays taken."""
     import socket
+    import sys
 
     sock = writer.get_extra_info("socket")
     if sock is None:
         return
     with contextlib.suppress(OSError, AttributeError):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    if sys.platform == "win32":
+        with contextlib.suppress(OSError, AttributeError, ValueError):
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, KEEPALIVE_IDLE * 1000, KEEPALIVE_INTERVAL * 1000))
+        return
+    for name, value in (("TCP_KEEPIDLE", KEEPALIVE_IDLE), ("TCP_KEEPALIVE", KEEPALIVE_IDLE),  # macOS spelling
+                        ("TCP_KEEPINTVL", KEEPALIVE_INTERVAL), ("TCP_KEEPCNT", KEEPALIVE_COUNT)):
+        opt = getattr(socket, name, None)
+        if opt is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, opt, value)
 
 
 def list_serial_ports() -> list[tuple[str, str]]:

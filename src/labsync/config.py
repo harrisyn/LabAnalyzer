@@ -435,6 +435,7 @@ class ConfigManager:
         self.secrets = secrets or SecretStore()
         self.data: dict[str, Any] = default_config()
         self.migrated_from: int | None = None
+        self.unresolved_secrets: set[str] = set()
 
     def load(self) -> dict[str, Any]:
         if not self.path.exists():
@@ -479,7 +480,12 @@ class ConfigManager:
     def _resolve_secrets(self, cfg: dict[str, Any]) -> None:
         for container, f, key in _secret_slots(cfg):
             if container.get(f) == KEYRING_MARKER:
-                container[f] = self.secrets.get(key)
+                value = self.secrets.get(key)
+                container[f] = value
+                if not value:
+                    self.unresolved_secrets.add(key)
+                    log.warning("secret %s is not in this account's credential store; deliveries that need it"
+                                " are held until it is entered again", key)
 
     def save(self, data: dict[str, Any] | None = None) -> None:
         if data is not None:
@@ -488,6 +494,11 @@ class ConfigManager:
         for container, f, key in _secret_slots(to_disk):
             value = container.get(f) or ""
             if value and value != KEYRING_MARKER and self.secrets.set(key, value):
+                container[f] = KEYRING_MARKER
+                self.unresolved_secrets.discard(key)
+            elif not value and key in self.unresolved_secrets:
+                # It was in the credential store but could not be read this time (another account, a
+                # service, a locked store). Keep pointing at it rather than erase it from the file.
                 container[f] = KEYRING_MARKER
         to_disk["config_version"] = CONFIG_VERSION
         self.path.parent.mkdir(parents=True, exist_ok=True)
