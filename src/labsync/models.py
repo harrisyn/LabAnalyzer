@@ -7,6 +7,7 @@ to know whether a result arrived as ASTM, HL7, POCT1-A or a vendor format.
 
 from __future__ import annotations
 
+import math
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -89,10 +90,20 @@ class Observation:
         text = (self.value or "").strip().lstrip("<>=~").strip()
         if not text:
             return None
+        if text.count(",") == 1 and "." not in text:
+            whole, frac = text.split(",")
+            if len(frac) == 3 and whole.lstrip("+-") not in ("", "0"):
+                # "1,234" is 1234 with a thousands separator on one analyzer and 1.234 with a
+                # decimal comma on another. Guessing wrong is a 1000-fold error in a patient
+                # result, so leave it as text and let the receiving system see what was sent.
+                return None
+            text = text.replace(",", ".")
         try:
-            return float(text.replace(",", ".")) if text.count(",") == 1 and "." not in text else float(text)
+            num = float(text)
         except ValueError:
             return None
+        # "NaN"/"INF" parse as floats but are not results, and json.dumps would emit invalid JSON.
+        return num if math.isfinite(num) else None
 
     @property
     def abnormal(self) -> bool:

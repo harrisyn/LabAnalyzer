@@ -100,7 +100,15 @@ class Hl7Handler(ProtocolHandler):
             await self._answer_query(parsed, lab.queries[0])
             return
 
-        await self.emit(lab)
+        try:
+            await self.emit(lab)
+        except Exception as exc:
+            # Not stored, so never answer AA: the instrument would discard a result we do not have.
+            self.log.error("[%s] message %s not stored: %s", self.ctx.device_name, parsed.msh.get(10), exc)
+            if mtype != "ACK" and self.ack_mode != "never":
+                await self.write(mllp_wrap(hl7.build_ack(parsed, "AE", "LIS could not store the message; resend"),
+                                           self.encoding))
+            return
         if mtype == "ACK":
             return
         if self.ack_mode == "never":

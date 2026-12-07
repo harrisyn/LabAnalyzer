@@ -208,8 +208,11 @@ Optional members: `patient.alternate_ids`, `patient.physician`, `patient.locatio
 `results[].reference_range`, `results[].status`, `results[].comments`, `qc` (for QC runs), and `attachments`
 (base64 images, when enabled on the destination).
 
-The receiver should answer 2xx once the result is stored. 408, 409, 423, 425, 429 and 5xx are retried with
-backoff; other 4xx responses park the item as failed for review.
+The receiver should answer 2xx once the result is stored. 5xx and the statuses that describe the destination
+rather than the result (401, 403, 404, 405, 407, 408, 409, 423, 425, 429) are retried with backoff, and the
+rest of the queue waits instead of failing item by item, so fixing a key or URL lets everything queued go out.
+Other 4xx responses (400, 413, 422...) park the item as failed for review. Numbers that are not finite and
+ambiguous values such as `1,234` are sent as text only, never as `numeric_value`.
 
 ### Existing 1.x integrations (`payload_format: "legacy"`)
 

@@ -185,7 +185,13 @@ class Database:
         class _Tx:
             def __enter__(self_inner):
                 db._lock.acquire()
-                db._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    db._conn.execute("BEGIN IMMEDIATE")
+                except BaseException:
+                    # e.g. "database is locked" or a closed database at shutdown: __exit__ will not
+                    # run, so release here or every later write (on any thread) waits forever.
+                    db._lock.release()
+                    raise
                 return db._conn
 
             def __exit__(self_inner, exc_type, exc, tb):

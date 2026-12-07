@@ -40,6 +40,10 @@ from .transport.runner import DeviceRunner, DeviceStatus
 log = logging.getLogger("labsync.engine")
 
 
+class StorageError(RuntimeError):
+    """The database refused an inbound message; the handler must not acknowledge it."""
+
+
 class Engine:
     def __init__(self, config: dict[str, Any], db: Database, imaging_home: Path | None = None):
         self.config = copy.deepcopy(config)
@@ -384,10 +388,14 @@ class Engine:
     async def _on_message(self, msg: LabMessage) -> None:
         try:
             message_id, stored = self.db.store_message(msg, self._destinations_for(msg.device_id))
-        except Exception:
+        except Exception as exc:
             log.exception("failed to store message from %s", msg.device_id)
-            self._publish("error", f"storage failure for {msg.device_id}")
-            return
+            spooled = self._spool_unsaved(msg)
+            self._publish("error", f"storage failure for {msg.device_id}"
+                          + (f"; raw data kept in {spooled}" if spooled else ""))
+            # Raise so the protocol handler does not acknowledge data it could not keep: HL7 answers
+            # AE and POCT1-A / vendor protocols withhold their ACK, so the instrument sends it again.
+            raise StorageError(f"could not store message: {exc}") from exc
         runner = self.runners.get(msg.device_id)
         if runner is not None:
             runner.note_message()
@@ -404,6 +412,32 @@ class Engine:
             worker.wake()
         self._publish("message", {"message_id": message_id, "device_id": msg.device_id,
                                   "reports": [rid for rid, _ in stored], "results": n_obs})
+
+    def _spool_unsaved(self, msg: LabMessage) -> str:
+        """Last resort when the database refuses a message: write it to ``data/unsaved`` so the
+        result is not lost (the instrument may already consider it delivered). Returns the path."""
+        import json
+        from datetime import UTC, datetime
+
+        from .models import report_to_dict
+
+        if self.db.path == ":memory:":
+            return ""
+        try:
+            folder = Path(self.db.path).parent / "unsaved"
+            folder.mkdir(parents=True, exist_ok=True)
+            stem = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%f')}-{''.join(c if c.isalnum() else '_' for c in msg.device_id)}"
+            path = folder / f"{stem}.json"
+            path.write_text(json.dumps({
+                "device_id": msg.device_id, "protocol": msg.protocol, "message_type": msg.message_type,
+                "received_at": msg.received_at.isoformat(), "peer": msg.peer,
+                "raw_latin1": msg.raw.decode("latin-1"), "reports": [report_to_dict(r) for r in msg.reports],
+            }, default=str, indent=1), encoding="utf-8")
+            log.error("message from %s kept in %s; re-import it once storage works", msg.device_id, path)
+            return str(path)
+        except Exception:
+            log.exception("could not spool unsaved message from %s", msg.device_id)
+            return ""
 
     async def _on_outbound(self, msg: LabMessage) -> None:
         with contextlib.suppress(Exception):

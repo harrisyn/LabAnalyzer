@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from itertools import count
 
 from ...models import Attachment, LabMessage, Observation, OrderRequest, Patient, PersonName, Report
@@ -159,18 +159,29 @@ def parse(text: str) -> Hl7Message:
 
 
 def hl7_datetime(value: str) -> str:
+    """HL7 TS (``YYYYMMDD[HHMM[SS[.S+]]][+/-ZZZZ]``) as ISO 8601.
+
+    A time zone offset, when the instrument sends one, is kept: dropping it would make the time be
+    read later as this computer's local time, which is wrong whenever the two differ."""
     value = (value or "").strip()
-    digits = re.match(r"\d+", value)
-    if not digits:
+    m = re.match(r"(\d+)(?:\.\d+)?([+-]\d{4})?", value)
+    if not m:
         return value
-    d = digits.group(0)
+    d, zone = m.group(1), m.group(2)
     for fmt, length in (("%Y%m%d%H%M%S", 14), ("%Y%m%d%H%M", 12), ("%Y%m%d", 8)):
         if len(d) >= length:
             try:
                 dt = datetime.strptime(d[:length], fmt)
             except ValueError:
                 continue
-            return dt.date().isoformat() if length == 8 else dt.isoformat()
+            if length == 8:
+                return dt.date().isoformat()
+            if zone:
+                sign = 1 if zone[0] == "+" else -1
+                hours, minutes = int(zone[1:3]), int(zone[3:5])
+                if hours < 24 and minutes < 60:
+                    dt = dt.replace(tzinfo=timezone(sign * timedelta(hours=hours, minutes=minutes)))
+            return dt.isoformat()
     return value
 
 

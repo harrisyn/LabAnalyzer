@@ -182,7 +182,10 @@ class DeviceRunner:
         host = self.transport.get("host") or "0.0.0.0"
         port = int(self.transport.get("port", 5000))
         try:
-            self._server = await asyncio.start_server(self._accept, host, port, reuse_address=True)
+            # reuse_address is left to asyncio (on for POSIX, off for Windows). On Windows, SO_REUSEADDR lets a
+            # second program (an old 1.x LabSync, another LIS agent) bind the same port without an error,
+            # and the instrument's connections then go to whichever one Windows picks.
+            self._server = await asyncio.start_server(self._accept, host, port)
         except OSError as exc:
             self.status.errors += 1
             self._set("error", f"cannot listen on {host}:{port}: {exc.strerror or exc}")

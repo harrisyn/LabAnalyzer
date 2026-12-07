@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import csv
 import io
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from .. import __version__
@@ -49,6 +49,21 @@ def _ts_or(value: Any, fallback: Any) -> str:
         except ValueError:
             pass
     return aware_ts(fallback)
+
+
+def iso_date_or_none(value: Any) -> str | None:
+    """A calendar date as ``YYYY-MM-DD``, or ``None``.
+
+    Instruments send birth dates that are empty, partial ("1980"), placeholders ("00000000") or
+    full time stamps. A receiver with a ``date`` column rejects anything but a real date (an empty
+    string included), which fails the whole result, so send null rather than pass them through."""
+    text = str(value or "").strip()
+    if len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        return None
 
 
 def _clean(d: dict[str, Any]) -> dict[str, Any]:
@@ -124,7 +139,7 @@ def legacy_json(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
             "patient_id": p.id or s.id,
             "sample_id": s.id,
             "name": p.name.full,
-            "dob": p.birth_date,
+            "dob": iso_date_or_none(p.birth_date),  # 1.x sent null when unknown, never ""
             "sex": p.sex,
             "physician": p.physician,
         },

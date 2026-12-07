@@ -38,6 +38,10 @@ class DestinationWorker:
         self.on_update = on_update
         self.sender: Sender = make_sender(dest)
         self._wake = asyncio.Event()
+        # One drain at a time: the "Send now" button and the worker loop must never pick up the
+        # same due rows together, or the destination receives every result twice.
+        self._drain_lock = asyncio.Lock()
+        self._halt_batch = False
         self._task: asyncio.Task | None = None
         self.last_error = ""
         self.last_success_at = ""
@@ -99,17 +103,20 @@ class DestinationWorker:
 
     async def drain(self) -> int:
         """Send every item that is due now. Returns the number delivered."""
-        delivered = 0
-        while True:
-            batch = self.db.due_outbox(self.id, limit=25)
-            if not batch:
-                return delivered
-            for row in batch:
-                ok = await self._deliver(row)
-                delivered += int(ok)
-                if not ok and self.last_error.startswith("connection error"):
-                    # The endpoint is down: stop hammering it, retries are already scheduled.
+        async with self._drain_lock:
+            delivered = 0
+            while True:
+                batch = self.db.due_outbox(self.id, limit=25)
+                if not batch:
                     return delivered
+                for row in batch:
+                    ok = await self._deliver(row)
+                    delivered += int(ok)
+                    if not ok and self._halt_batch:
+                        # The destination itself is down or refusing us (unreachable, TLS, 5xx, auth):
+                        # every other item would fail the same way, and each try can cost a full
+                        # timeout. Their retries are scheduled; stop here.
+                        return delivered
 
     async def _deliver(self, row) -> bool:
         report = report_from_json(json.loads(row["report_json"]))
@@ -123,6 +130,7 @@ class DestinationWorker:
             status, note = await self.sender.send(report, ctx)
         except DeliveryError as exc:
             self.last_error = str(exc)
+            self._halt_batch = exc.retryable
             attempts = int(row["attempts"]) + 1
             if not exc.retryable or (self.max_attempts and attempts >= self.max_attempts):
                 self.db.mark_failed(row["outbox_id"], str(exc), exc.status)
@@ -136,8 +144,13 @@ class DestinationWorker:
             return False
         except Exception as exc:  # a bug in a formatter must not wedge the queue
             self.last_error = f"internal error: {exc}"
+            self._halt_batch = False  # specific to this item
             log.exception("unexpected error delivering to %s", self.name)
-            self.db.mark_retry(row["outbox_id"], self.last_error, backoff(int(row["attempts"]) + 1))
+            attempts = int(row["attempts"]) + 1
+            if self.max_attempts and attempts >= self.max_attempts:
+                self.db.mark_failed(row["outbox_id"], self.last_error)
+            else:
+                self.db.mark_retry(row["outbox_id"], self.last_error, backoff(attempts))
             self.on_update(self.id)
             return False
         self.db.mark_sent(row["outbox_id"], status, note)
