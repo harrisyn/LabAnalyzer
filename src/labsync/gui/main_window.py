@@ -31,7 +31,7 @@ from ..logging_setup import log_feed
 from ..storage.db import Database
 from ..transport.runner import DeviceStatus
 from . import theme
-from .common import PAD, local_ts, make_tree, replace_rows
+from .common import PAD, bind_context_menu, copy_text, local_ts, make_tree, one_line, replace_rows
 from .device_grid import DeviceGrid
 from .dialogs import DestinationDialog, DeviceDialog, ImagingDialog, SettingsDialog
 from .tray import Tray
@@ -85,8 +85,10 @@ class MainWindow:
         self._quit_requested = threading.Event()
 
         root.title(self.cfg.get("app_name", "LabSync"))
-        root.geometry("1320x800")
-        root.minsize(1040, 640)
+        # Sized for the screen: 1320x800 at 100 %, larger on high-DPI screens, never more than fits
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry(f"{min(theme.px(1320), int(sw * 0.9))}x{min(theme.px(800), int(sh * 0.88))}")
+        root.minsize(min(theme.px(1040), int(sw * 0.8)), min(theme.px(640), int(sh * 0.75)))
         icon = paths.resource_path("icon.png")
         try:
             self._icon = tk.PhotoImage(file=str(icon))
@@ -241,6 +243,8 @@ class MainWindow:
         self.b_theme.configure(image=theme.icon("moon" if theme.mode() == "dark" else "sun", 18, "muted"))
         self.b_more.configure(image=theme.icon("more", 18, "muted"))
         c = theme.color
+        self.t_fail_detail.configure(background=c("surface2"), foreground=c("text"), selectbackground=c("accent_soft"),
+                                     selectforeground=c("text"), font=theme.FONTS.get("table", ("TkDefaultFont", 10)))
         for tree in (self.t_dev, self.t_img, self.t_res, self.t_dst, self.t_fail, self.t_msg):
             tree.tag_configure("connected", foreground=c("ok"))
             tree.tag_configure("error", foreground=c("danger"))
@@ -353,7 +357,7 @@ class MainWindow:
         self.t_img = make_tree(holder, [
             ("time", "Received", 160), ("patient", "Patient", 180), ("accession", "Accession", 110),
             ("modality", "Modality", 70), ("desc", "Study", 180), ("from", "From", 110), ("images", "Images", 60),
-            ("delivery", "Delivery", 260), ("problem", "Problem", 320)])
+            ("delivery", "Delivery", 260), ("problem", "Problem", 320, 900)])
 
     def _build_results(self) -> None:
         actions, card = self._page("Results", PAGES[2][2])
@@ -382,10 +386,12 @@ class MainWindow:
         ttk.Button(bar, text="Refresh", command=self.refresh_results).pack(side="right")
         holder = self._holder(card)
         self.t_res = make_tree(holder, [
-            ("time", "Received", 150), ("device", "Instrument", 170), ("specimen", "Specimen", 140),
-            ("pid", "Patient ID", 120), ("pname", "Patient", 190), ("tests", "Tests", 60), ("abn", "Abnormal", 70),
-            ("kind", "Type", 60), ("delivery", "Delivery", 140)])
+            ("time", "Received", 150, 0), ("device", "Instrument", 190, 60), ("specimen", "Specimen", 120),
+            ("pid", "Patient ID", 110), ("pname", "Patient", 180, 80), ("tests", "Tests", 60), ("abn", "Abnormal", 70),
+            ("kind", "Type", 60), ("delivery", "Delivery", 100), ("problem", "Delivery problem", 260, 700)])
         self.t_res.bind("<Double-1>", lambda e: self.open_report())
+        self.t_res.bind("<Return>", lambda e: self.open_report())
+        bind_context_menu(self.t_res, self._results_menu)
 
     def _build_delivery(self) -> None:
         actions, card = self._page("Delivery", PAGES[3][2])
@@ -394,10 +400,11 @@ class MainWindow:
                                 ("Remove", self.remove_destination), ("Add destination", self.add_destination)])
         top = self._holder(card)
         self.t_dst = make_tree(top, [
-            ("name", "Destination", 200), ("type", "Type", 90), ("target", "Target", 300), ("sched", "Schedule", 120),
-            ("pending", "Waiting", 70), ("sent", "Sent", 70), ("failed", "Failed", 70), ("last", "Last error", 320)],
+            ("name", "Destination", 200, 60), ("type", "Type", 90), ("target", "Target", 240, 300), ("sched", "Schedule", 120),
+            ("pending", "Waiting", 70), ("sent", "Sent", 70), ("failed", "Failed", 70), ("last", "Last error", 320, 900)],
             height=6, selectmode="browse")
         self.t_dst.bind("<Double-1>", lambda e: self.edit_destination())
+        bind_context_menu(self.t_dst, self._destination_menu)
         page = self.pages["Delivery"]
         card.pack_configure(expand=False)
         head = ttk.Frame(page)
@@ -407,10 +414,18 @@ class MainWindow:
         ttk.Button(head, text="Retry selected", command=self.retry_selected).pack(side="right")
         card2 = ttk.Frame(page, style="Card.TFrame", padding=theme.CARD_PAD)
         card2.pack(fill="both", expand=True)
-        self.t_fail = make_tree(self._holder(card2), [
-            ("time", "Last attempt", 150), ("dest", "Destination", 160), ("specimen", "Specimen", 130),
-            ("device", "Instrument", 150), ("attempts", "Attempts", 70), ("code", "Code", 60), ("error", "Error", 420)],
-            height=8)
+        holder2 = self._holder(card2)
+        self.t_fail = make_tree(holder2, [
+            ("time", "Last attempt", 150, 0), ("dest", "Destination", 160, 40), ("specimen", "Specimen", 120),
+            ("device", "Instrument", 220, 80), ("attempts", "Attempts", 70), ("code", "Code", 60),
+            ("error", "Error", 420, 1000)], height=8)
+        bind_context_menu(self.t_fail, self._failed_menu)
+        # The full error of the selected failure, readable and copyable without opening anything
+        self.t_fail_detail = tk.Text(holder2, height=3, wrap="word", borderwidth=0, highlightthickness=0,
+                                     padx=8, pady=6, cursor="arrow")
+        self.t_fail_detail.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(PAD // 2, 0))
+        self.t_fail.bind("<<TreeviewSelect>>", lambda e: self._show_failure(), add="+")
+        self._show_failure()
 
     def _build_messages(self) -> None:
         actions, card = self._page("Messages", PAGES[4][2])
@@ -419,7 +434,7 @@ class MainWindow:
         self.t_msg = make_tree(holder, [
             ("time", "Time", 150), ("device", "Instrument", 170), ("dir", "Dir", 45), ("protocol", "Protocol", 80),
             ("type", "Type", 80), ("sender", "Sender", 200), ("size", "Bytes", 70), ("reports", "Reports", 60),
-            ("warn", "Warnings", 300)])
+            ("warn", "Warnings", 300, 900)])
         self.t_msg.bind("<Double-1>", lambda e: self.open_message())
 
     def _build_log(self) -> None:
@@ -829,10 +844,12 @@ class MainWindow:
                 delivery = "FAILED"
             else:
                 delivery = "waiting"
-            tags = ("qc",) if r["is_qc"] else ("abnormal",) if r["abnormal_count"] else ()
+            tags = ("failed",) if delivery == "FAILED" else ("qc",) if r["is_qc"] else (
+                ("abnormal",) if r["abnormal_count"] else ())
+            problem = one_line(r["delivery_error"]) if delivery != "sent" else ""
             rows.append((str(r["id"]), (local_ts(r["received_at"]), self._device_name(r["device_id"]), r["specimen_id"] or "",
                                         r["patient_id"] or "", r["patient_name"] or "", r["observation_count"],
-                                        r["abnormal_count"] or "", "QC" if r["is_qc"] else "", delivery), tags))
+                                        r["abnormal_count"] or "", "QC" if r["is_qc"] else "", delivery, problem), tags))
         replace_rows(self.t_res, rows)
 
     def refresh_delivery(self) -> None:
@@ -856,14 +873,17 @@ class MainWindow:
                                           else d.get("folder", ""))
             tags = ("disabled",) if not d.get("enabled", True) else ("failed",) if st.get("failed") else ()
             rows.append((d["id"], (d.get("name"), d.get("type"), target, sched_text, st.get("pending", 0),
-                                   st.get("sent", 0), st.get("failed", 0), st.get("last_error", "")), tags))
+                                   st.get("sent", 0), st.get("failed", 0), one_line(st.get("last_error", ""))), tags))
         replace_rows(self.t_dst, rows)
         failed = []
+        self._failures: dict[str, Any] = {}
         for f in self.db.failed_items():
+            self._failures[str(f["id"])] = f
             failed.append((str(f["id"]), (local_ts(f["last_attempt_at"]), names.get(f["destination_id"], f["destination_id"]),
                                           f["specimen_id"] or "", self._device_name(f["device_id"]), f["attempts"],
-                                          f["response_code"] or "", f["last_error"] or ""), ()))
+                                          f["response_code"] or "", one_line(f["last_error"])), ()))
         replace_rows(self.t_fail, failed)
+        self._show_failure()
 
     def refresh_imaging(self) -> None:
         self._dirty["imaging"] = False
@@ -1099,17 +1119,18 @@ class MainWindow:
         self.root.wait_window(dlg)
         if dlg.result:
             old_theme = self.cfg.get("theme")
+            old_size = self.cfg.get("list_text_size")
             if self._commit(dlg.result):
                 logging.getLogger("labsync").setLevel(self.cfg.get("log_level", "INFO"))
                 self.root.title(self.cfg.get("app_name", "LabSync"))
                 self.l_instance.configure(text=self.cfg.get("instance_id", ""))
-                if self.cfg.get("theme") != old_theme:
-                    theme.apply(self.root, self.cfg.get("theme", "system"))
+                if self.cfg.get("theme") != old_theme or self.cfg.get("list_text_size") != old_size:
+                    theme.apply(self.root, self.cfg.get("theme", "system"), self.cfg.get("list_text_size", "normal"))
                 self._update_links()
 
     # ================================================================== viewers
-    def open_report(self) -> None:
-        rid = self._selected(self.t_res)
+    def open_report(self, report_id: int | None = None) -> None:
+        rid = str(report_id) if report_id is not None else self._selected(self.t_res)
         if not rid:
             return
         report = self.db.load_report(int(rid), with_attachments=True)
@@ -1125,6 +1146,120 @@ class MainWindow:
 
         ReportWindow(self.root, report, {"device": self._device_name(row["device_id"]), "received_at": row["received_at"]},
                      raw, self.db.report_delivery(int(rid)), dests, resend)
+
+    def _show_failure(self) -> None:
+        """Full error text of the selected failed delivery, under the list."""
+        sel = self.t_fail.selection()
+        f = getattr(self, "_failures", {}).get(sel[0]) if sel else None
+        if f is not None:
+            text = f"{f['specimen_id'] or 'Result'}: {f['last_error'] or 'no error was recorded'}"
+        elif self.t_fail.get_children(""):
+            text = "Select a failed delivery to read its full error here. Right-click for more."
+        else:
+            text = "Nothing has failed."
+        if self.t_fail_detail.get("1.0", "end-1c") != text:
+            self.t_fail_detail.configure(state="normal")
+            self.t_fail_detail.delete("1.0", "end")
+            self.t_fail_detail.insert("1.0", text)
+            self.t_fail_detail.configure(state="disabled")
+
+    def _report_rows(self, ids: tuple[str, ...]) -> list[dict[str, Any]]:
+        keys = list(self.t_res["columns"])
+        return [dict(zip(keys, self.t_res.item(i, "values"), strict=False)) for i in ids if self.t_res.exists(i)]
+
+    def _results_menu(self, menu: tk.Menu, ids: tuple[str, ...]) -> None:
+        """Right-click on Results: open, send again, copy."""
+        report_ids = [int(i) for i in ids]
+        rows = self._report_rows(ids)
+        many = len(report_ids) > 1
+        menu.add_command(label="Open", command=self.open_report, state="disabled" if many else "normal")
+        menu.add_command(label="View raw message", command=lambda: self.open_report_message(report_ids[0]),
+                         state="disabled" if many else "normal")
+        menu.add_separator()
+        failed = self.db.failed_outbox_ids(report_ids)
+        menu.add_command(label=f"Retry failed delivery ({len(failed)})" if many and failed else "Retry failed delivery",
+                         command=lambda: self.retry_outbox(failed), state="normal" if failed else "disabled")
+        dests = [d for d in self.cfg.get("destinations", []) if d.get("enabled", True)]
+        what = f"{len(report_ids)} results" if many else "this result"
+        if len(dests) == 1:
+            d = dests[0]
+            menu.add_command(label=f"Send again to {d.get('name', d['id'])}",
+                             command=lambda: self.resend_results(report_ids, [d["id"]], what))
+        elif dests:
+            sub = tk.Menu(menu, tearoff=False)
+            for d in dests:
+                sub.add_command(label=d.get("name", d["id"]),
+                                command=lambda d=d: self.resend_results(report_ids, [d["id"]], what))
+            sub.add_separator()
+            sub.add_command(label="All destinations",
+                            command=lambda: self.resend_results(report_ids, [d["id"] for d in dests], what))
+            menu.add_cascade(label="Send again to", menu=sub)
+        else:
+            menu.add_command(label="Send again (no destination is turned on)", state="disabled")
+        menu.add_separator()
+        for key, label in (("specimen", "Copy specimen ID"), ("pid", "Copy patient ID"),
+                           ("problem", "Copy delivery problem")):
+            values = [str(r.get(key, "")) for r in rows if r.get(key)]
+            menu.add_command(label=label, command=lambda v=values: copy_text(self.root, "\n".join(v)),
+                             state="normal" if values else "disabled")
+
+    def _failed_menu(self, menu: tk.Menu, ids: tuple[str, ...]) -> None:
+        """Right-click on Failed deliveries."""
+        failures = [self._failures[i] for i in ids if i in getattr(self, "_failures", {})]
+        menu.add_command(label="Retry" if len(ids) == 1 else f"Retry {len(ids)} deliveries", command=self.retry_selected)
+        menu.add_command(label="Open result", command=lambda: self.open_report(int(failures[0]["report_id"])),
+                         state="normal" if len(failures) == 1 else "disabled")
+        menu.add_separator()
+        menu.add_command(label="Copy error", command=lambda: copy_text(
+            self.root, "\n".join(f["last_error"] or "" for f in failures)))
+        menu.add_command(label="Copy specimen ID", command=lambda: copy_text(
+            self.root, "\n".join(f["specimen_id"] or "" for f in failures)))
+
+    def _destination_menu(self, menu: tk.Menu, ids: tuple[str, ...]) -> None:
+        """Right-click on a destination."""
+        last = self.t_dst.set(ids[0], "last") if ids else ""
+        failed = self.t_dst.set(ids[0], "failed") if ids else 0
+        menu.add_command(label="Test connection", command=self.test_selected_destination)
+        menu.add_command(label="Send now", command=self.flush_destination)
+        menu.add_command(label="Retry failed", command=self.retry_failed,
+                         state="normal" if str(failed) not in ("", "0") else "disabled")
+        menu.add_separator()
+        menu.add_command(label="Edit…", command=self.edit_destination)
+        menu.add_command(label="Copy last error", command=lambda: copy_text(self.root, last),
+                         state="normal" if last else "disabled")
+
+    def retry_outbox(self, outbox_ids: list[int]) -> None:
+        """Put failed deliveries back in the queue (as 'Retry failed' does)."""
+        if not outbox_ids:
+            return
+        fut = self.engine.call(self.engine.retry_failed(None, outbox_ids))
+        fut.add_done_callback(lambda f: self.root.after(300, self._after_resend))
+
+    def resend_results(self, report_ids: list[int], dest_ids: list[str], what: str = "") -> None:
+        """Queue results again for these destinations (as the result window's Resend does)."""
+        if not report_ids or not dest_ids:
+            return
+        delivered = self.db.query(
+            f"SELECT COUNT(*) AS n FROM outbox WHERE status='sent' AND report_id IN ({','.join('?' * len(report_ids))})"
+            f" AND destination_id IN ({','.join('?' * len(dest_ids))})", [*report_ids, *dest_ids])[0]["n"]
+        if delivered and not messagebox.askyesno(
+                "Send again",
+                f"{what.capitalize() or 'This result'} already went through to that destination"
+                f"{'' if delivered == 1 else f' ({delivered} deliveries)'}. Sending again may create a duplicate "
+                "there.\n\nSend again anyway?", parent=self.root):
+            return
+        futures = [self.engine.call(self.engine.resend_reports(report_ids, d)) for d in dest_ids]
+        futures[-1].add_done_callback(lambda f: self.root.after(300, self._after_resend))
+
+    def _after_resend(self) -> None:
+        self._dirty["results"] = self._dirty["delivery"] = True
+        self._refresh_current()
+
+    def open_report_message(self, report_id: int) -> None:
+        raw, protocol = self.db.report_message_raw(report_id)
+        rows = self._report_rows((str(report_id),))
+        title = " · ".join(str(rows[0].get(k, "")) for k in ("device", "time", "specimen")) if rows else "Message"
+        RawMessageWindow(self.root, f"{title} · {protocol}", raw)
 
     def open_message(self) -> None:
         mid = self._selected(self.t_msg)
@@ -1288,7 +1423,7 @@ def run(mgr: ConfigManager, minimized: bool = False, instance=None) -> int:
         except Exception:
             pass
     root = tk.Tk()
-    theme.apply(root, cfg.get("theme", "system"))
+    theme.apply(root, cfg.get("theme", "system"), cfg.get("list_text_size", "normal"))
     window = MainWindow(root, mgr, engine, db)
     for problem in validate(cfg):
         log.warning("configuration: %s", problem)

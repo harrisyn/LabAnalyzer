@@ -583,6 +583,13 @@ class SettingsDialog(_Dialog):
         for value, text in (("system", "Match the system"), ("light", "Light"), ("dark", "Dark")):
             ttk.Radiobutton(modes, text=text, value=value, variable=self.v_theme).pack(anchor="w", pady=2)
         f.add("Mode", modes, hint="You can also switch from the sun / moon button at the bottom of the sidebar.")
+        f.section("Lists")
+        labels = theme.TEXT_SIZE_LABELS
+        self.v_text = tk.StringVar(value=labels.get(cfg.get("list_text_size", "normal"), "Normal"))
+        f.add("Text size", ttk.Combobox(f, textvariable=self.v_text, values=list(labels.values()), state="readonly",
+                                        width=10),
+              hint="Size of the text in the Results, Delivery, Messages and other lists. Lists already follow "
+                   "your screen's scaling; make them larger here if they are still hard to read.")
 
         # Integrations: each plugin can be turned on; its own options show only when it is on
         f = Form(nb, padding=PAD * 1.5)
@@ -646,7 +653,9 @@ class SettingsDialog(_Dialog):
         c.update(app_name=self.v_app.get().strip() or "LabSync", instance_id=self.v_inst.get().strip(),
                  auto_start=bool(self.v_auto.get()), start_minimized=bool(self.v_min.get()),
                  minimize_to_tray=bool(self.v_tray.get()), check_updates=bool(self.v_upd.get()),
-                 theme=self.v_theme.get(), log_level=self.v_level.get(), retention_days=ret)
+                 theme=self.v_theme.get(), log_level=self.v_level.get(), retention_days=ret,
+                 list_text_size=next((k for k, v in theme.TEXT_SIZE_LABELS.items() if v == self.v_text.get()),
+                                     "normal"))
         c["orders"] = {"provider": self.v_oprov.get(), "url": self.v_ourl.get().strip(), "timeout": 10,
                        "auth": {"method": "api_key", "header": "X-API-Key", "api_key": self.v_okey.get()}
                        if self.v_okey.get() else {"method": "none"}}

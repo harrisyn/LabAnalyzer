@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import sys
 import tkinter as tk
+import tkinter.font as tkfont
+from collections.abc import Callable
 from datetime import datetime
 from tkinter import ttk
+
+from . import theme
 
 PAD = 8
 
@@ -21,14 +26,44 @@ def local_ts(iso: str | None, with_seconds: bool = True) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S" if with_seconds else "%Y-%m-%d %H:%M")
 
 
-def make_tree(parent: tk.Misc, columns: list[tuple[str, str, int]], height: int = 12,
-              selectmode: str = "extended") -> ttk.Treeview:
-    """Treeview with scrollbars inside ``parent`` (which should be an empty frame)."""
+def one_line(text: object) -> str:
+    """Cell text on one line: a list row only shows its first line, and errors often span several."""
+    return " ".join(str(text or "").split())
+
+
+def make_tree(parent: tk.Misc, columns: list[tuple], height: int = 12,
+              selectmode: str = "extended", tooltips: bool = True) -> ttk.Treeview:
+    """Treeview with scrollbars inside ``parent`` (which should be an empty frame).
+
+    ``columns``: ``(key, title, width)`` or ``(key, title, width, weight)``. Widths are at 100 % and are
+    scaled for the screen and the list text size. Columns then grow to fill the list: each takes a share
+    of the spare width in proportion to its weight (default: its width if it is a wide, text column, so
+    narrow number columns stay narrow). Give long text such as errors a big weight. Hovering a cell whose
+    text doesn't fit shows all of it."""
     tree = ttk.Treeview(parent, columns=[c[0] for c in columns], show="headings", height=height,
                         selectmode=selectmode)
-    for key, title, width in columns:
+    spec = []
+    for col in columns:
+        key, title, width = col[:3]
+        weight = col[3] if len(col) > 3 else (width if width >= 150 else 0)
+        spec.append((key, title, width, weight))
         tree.heading(key, text=title, anchor="w", command=lambda k=key: sort_tree(tree, k, False))
-        tree.column(key, width=width, minwidth=40, stretch=width >= 150, anchor="w")
+        tree.column(key, width=theme.list_px(width), minwidth=theme.px(40), stretch=False, anchor="w")
+    tree._ls_columns = spec  # type: ignore[attr-defined]
+    tree._ls_fit = None  # type: ignore[attr-defined]
+    tree.bind("<Configure>", lambda e: fit_columns(tree), add="+")
+
+    def restyle() -> None:
+        if tree.winfo_exists():
+            tree._ls_fit = None  # type: ignore[attr-defined]
+            fit_columns(tree)
+        else:
+            theme.remove_on_change(restyle)
+
+    theme.on_change(restyle)
+    tree.bind("<Destroy>", lambda e: theme.remove_on_change(restyle) if e.widget is tree else None, add="+")
+    if tooltips:
+        CellTip(tree)
     ys = ttk.Scrollbar(parent, orient="vertical", command=tree.yview)
     xs = ttk.Scrollbar(parent, orient="horizontal", command=tree.xview)
     tree.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
@@ -38,6 +73,179 @@ def make_tree(parent: tk.Misc, columns: list[tuple[str, str, int]], height: int 
     parent.rowconfigure(0, weight=1)
     parent.columnconfigure(0, weight=1)
     return tree
+
+
+def column_widths(spec: list[tuple], available: int, measure: Callable[[str], int]) -> list[int]:
+    """Widths for ``spec`` (key, title, base width, weight) in ``available`` pixels.
+
+    Each column gets at least its scaled base width and room for its heading; spare width is shared by
+    weight (all to the last column if no column has a weight). If the list is narrower than that, the
+    columns keep their base widths and the list scrolls sideways."""
+    base = [max(theme.list_px(width), measure(title) + theme.px(30)) for _, title, width, _ in spec]
+    extra = available - sum(base)
+    if extra <= 0:
+        return base
+    weights = [w for *_, w in spec]
+    total = sum(weights)
+    if total <= 0:
+        weights = [0] * (len(spec) - 1) + [1]
+        total = 1
+    out = [b + int(extra * w / total) for b, w in zip(base, weights, strict=True)]
+    out[-1] += available - sum(out)  # rounding: fill exactly, so no sideways scrollbar shows
+    return out
+
+
+def fit_columns(tree: ttk.Treeview) -> None:
+    """Size the columns to the list's current width (see ``make_tree``)."""
+    spec = getattr(tree, "_ls_columns", None)
+    if not spec:
+        return
+    try:
+        available = tree.winfo_width()
+    except tk.TclError:
+        return
+    if available <= 1 or getattr(tree, "_ls_fit", None) == available:
+        return
+    tree._ls_fit = available  # type: ignore[attr-defined]
+    head = tkfont.Font(root=tree, font=theme.FONTS.get("table_head") or "TkDefaultFont")
+    for (key, *_), width in zip(spec, column_widths(spec, available, head.measure), strict=True):
+        tree.column(key, width=width)
+
+
+class CellTip:
+    """Shows the whole text of a list cell that is cut off, after the pointer rests on it."""
+
+    DELAY = 450
+
+    def __init__(self, tree: ttk.Treeview):
+        self.tree = tree
+        self.win: tk.Toplevel | None = None
+        self.cell: tuple[str, str] | None = None
+        self.job: str | None = None
+        tree.bind("<Motion>", self._motion, add="+")
+        tree.bind("<Leave>", lambda e: self.hide(), add="+")
+        tree.bind("<ButtonPress>", lambda e: self.hide(), add="+")
+        tree.bind("<MouseWheel>", lambda e: self.hide(), add="+")
+
+    def _motion(self, event: tk.Event) -> None:
+        tree = self.tree
+        row = tree.identify_row(event.y)
+        col = tree.identify_column(event.x)
+        cell = (row, col) if row and col and tree.identify_region(event.x, event.y) == "cell" else None
+        if cell == self.cell:
+            return
+        self.hide()
+        self.cell = cell
+        if cell is not None:
+            self.job = tree.after(self.DELAY, lambda: self.show(event.x_root, event.y_root))
+
+    def text(self) -> str:
+        if self.cell is None:
+            return ""
+        row, col = self.cell
+        try:
+            index = int(col.lstrip("#")) - 1
+            key = self.tree["displaycolumns"]
+            key = self.tree["columns"][index] if key in ("#all", ("#all",)) else key[index]
+            text = str(self.tree.set(row, key))
+            width = int(self.tree.column(key, "width"))
+        except (tk.TclError, ValueError, IndexError):
+            return ""
+        font = tkfont.Font(root=self.tree, font=theme.FONTS.get("table") or "TkDefaultFont")
+        return text if font.measure(text) > width - theme.px(14) else ""
+
+    def show(self, x: int, y: int) -> None:
+        self.job = None
+        text = self.text()
+        if not text:
+            return
+        win = tk.Toplevel(self.tree)
+        win.withdraw()
+        win.overrideredirect(True)
+        try:
+            win.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        c = theme.color
+        win.configure(background=c("border"))
+        tk.Label(win, text=text, justify="left", wraplength=theme.px(640), background=c("surface2"),
+                 foreground=c("text"), font=theme.FONTS.get("table") or "TkDefaultFont", padx=theme.px(10),
+                 pady=theme.px(6)).pack(padx=1, pady=1)
+        win.update_idletasks()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        x = min(x + theme.px(12), sw - w - 4)
+        y = y + theme.px(18) if y + theme.px(18) + h < sh else y - h - theme.px(8)
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        win.deiconify()
+        self.win = win
+
+    def hide(self) -> None:
+        if self.job is not None:
+            self.tree.after_cancel(self.job)
+            self.job = None
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except tk.TclError:
+                pass
+            self.win = None
+        self.cell = None
+
+
+def bind_context_menu(tree: ttk.Treeview, build: Callable[[tk.Menu, tuple[str, ...]], None]) -> None:
+    """Right-click (Control-click or two-finger click on a Mac) opens a menu for the rows under the pointer.
+
+    A click on a row that isn't selected selects just that row first, as in a file manager. ``build`` fills
+    the menu for the selected rows; an empty menu isn't shown."""
+
+    def popup(event: tk.Event) -> str:
+        row = tree.identify_row(event.y)
+        if not row:
+            return "break"
+        if row not in tree.selection():
+            tree.selection_set(row)
+        tree.focus(row)
+        menu = tk.Menu(tree, tearoff=False)
+        build(menu, tuple(tree.selection()))
+        if menu.index("end") is not None:
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+        return "break"
+
+    if sys.platform == "darwin":
+        tree.bind("<Button-2>", popup, add="+")
+        tree.bind("<Control-Button-1>", popup, add="+")
+    else:
+        tree.bind("<Button-3>", popup, add="+")
+    tree.bind("<Shift-F10>", lambda e: _menu_at_focus(tree, popup), add="+")
+    for key in ("<App>", "<Menu>"):  # the menu key is App on Windows, Menu under X11
+        try:
+            tree.bind(key, lambda e: _menu_at_focus(tree, popup), add="+")
+        except tk.TclError:
+            pass
+
+
+def _menu_at_focus(tree: ttk.Treeview, popup: Callable[[tk.Event], str]) -> str:
+    """Keyboard: the menu key or Shift+F10 opens the menu at the focused row."""
+    row = tree.focus() or (tree.selection() or ("",))[0]
+    if not row:
+        return "break"
+    bbox = tree.bbox(row)
+    if not bbox:
+        tree.see(row)
+        bbox = tree.bbox(row) or (0, 0, 0, 0)
+    event = tk.Event()
+    event.x, event.y = bbox[0] + theme.px(20), bbox[1] + bbox[3] // 2
+    event.x_root, event.y_root = tree.winfo_rootx() + event.x, tree.winfo_rooty() + event.y
+    return popup(event)
+
+
+def copy_text(widget: tk.Misc, text: str) -> None:
+    widget.clipboard_clear()
+    widget.clipboard_append(text)
 
 
 def _sort_key(v):
