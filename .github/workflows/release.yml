@@ -12,6 +12,12 @@ on:
         description: "Version to build, e.g. 2.0.1"
         required: true
 
+# One release build per version at a time. A second build of the same version
+# waits for the first to finish; a running release is never cancelled midway.
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.version || github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
