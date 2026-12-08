@@ -27,7 +27,8 @@ from typing import Any
 
 import requests
 
-from ... import __version__
+from ... import __version__, paths
+from ...outbound.formats import SIMULATION_HEADER
 from .. import Link
 
 log = logging.getLogger("labsync.plugins.serenity")
@@ -93,9 +94,12 @@ def network_words(exc: Exception) -> str:
 
 
 def headers(settings: dict[str, Any], what: str = "") -> dict[str, str]:
-    return {"X-Device-Key": settings.get("device_key") or "",
-            "User-Agent": f"LabSync/{__version__}" + (f" ({what})" if what else ""),
-            "Accept": "application/json"}
+    out = {"X-Device-Key": settings.get("device_key") or "",
+           "User-Agent": f"LabSync/{__version__}" + (f" ({what})" if what else ""),
+           "Accept": "application/json"}
+    if paths.simulation_active():
+        out[SIMULATION_HEADER] = "true"  # everything this process sends is test data
+    return out
 
 
 class SerenityLink(Link):
@@ -116,7 +120,8 @@ class SerenityLink(Link):
             return None
         url = self.settings["url"].rstrip("/") + "/device-gateway/heartbeat"
         try:
-            r = self.session.post(url, json={"version": __version__, "report": report}, headers=headers(self.settings),
+            r = self.session.post(url, json={"version": __version__, "report": report,
+                                                     **({"simulation": True} if paths.simulation_active() else {})}, headers=headers(self.settings),
                                   timeout=30, verify=self.settings.get("ca_bundle") or True)
         except requests.RequestException as exc:
             self._fail(network_words(exc))

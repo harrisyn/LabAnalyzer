@@ -13,6 +13,16 @@ from ..models import Report
 
 SCHEMA = "labsync.result.v1"
 
+# Header on every request LabSync sends while in simulation mode; the payloads carry "simulated": true too.
+SIMULATION_HEADER = "X-LabSync-Simulation"
+# FHIR security label for test data (HL7 v3 ActReason HTEST, "test health data").
+TEST_DATA_TAG = {"system": "http://terminology.hl7.org/CodeSystem/v3-ActReason", "code": "HTEST",
+                 "display": "test health data"}
+
+
+def simulated(ctx: dict[str, Any]) -> bool:
+    return bool(ctx.get("simulated"))
+
 
 def aware_ts(value: Any) -> str:
     """Return an ISO 8601 date-time that always carries a UTC offset.
@@ -111,6 +121,8 @@ def labsync_json(report: Report, ctx: dict[str, Any], include_attachments: bool 
         ],
         "comments": report.comments,
     }
+    if simulated(ctx):
+        out["simulated"] = True
     if report.is_qc and report.qc_info:
         out["qc"] = report.qc_info
     if include_attachments and report.attachments:
@@ -136,7 +148,7 @@ def legacy_json(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
             "timestamp": local_naive_ts(o.observed_at) or local_naive_ts(ctx.get("received_at")),
             "sequence": str(o.sequence),
         })
-    return {
+    out = {
         "instance_id": ctx.get("instance_id", ""),
         "analyzer_type": ctx.get("legacy_analyzer_type") or ctx.get("model") or ctx.get("device_name", ""),
         # Naive local time (the server column has no time zone). The time LabSync received the result,
@@ -156,6 +168,12 @@ def legacy_json(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
         },
         "results": results,
     }
+    if simulated(ctx):
+        # Top level for receivers that read it, and inside patient (stored as JSON by core-api-v2) so the
+        # stored row still says so where the receiver drops fields it does not know.
+        out["simulated"] = True
+        out["patient"]["simulated"] = True
+    return out
 
 
 def fhir_bundle(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
@@ -234,6 +252,9 @@ def fhir_bundle(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
         dr["specimen"] = [{"reference": specimen_ref}]
     entries.append({"resource": dr, "request": {"method": "POST", "url": "DiagnosticReport",
                                                  "ifNoneExist": f"identifier=urn:labsync:report|{report.id}"}})
+    if simulated(ctx):
+        for entry in entries:
+            entry["resource"].setdefault("meta", {}).setdefault("security", []).append(dict(TEST_DATA_TAG))
     return {"resourceType": "Bundle", "type": "transaction", "entry": entries}
 
 

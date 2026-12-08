@@ -430,12 +430,15 @@ def build_ack(original: Hl7Message, code: str = "AA", text: str = "", msg_type: 
 
 def report_to_oru(report: Report, *, device_name: str = "", sending_app: str = "LabSync",
                   sending_facility: str = "", receiving_app: str = "", receiving_facility: str = "",
-                  version: str = "2.5.1") -> str:
-    """Build an ORU^R01 for one report (for forwarding results to a LIS/HIS)."""
+                  version: str = "2.5.1", simulated: bool = False) -> str:
+    """Build an ORU^R01 for one report (for forwarding results to a LIS/HIS).
+
+    A simulated report goes out with processing ID ``T`` (training), HL7's own marker for data that
+    must not be treated as production."""
     p, s = report.patient, report.specimen
     segs = [build_msh("ORU^R01^ORU_R01", sending_app=sending_app, sending_facility=sending_facility,
                       receiving_app=receiving_app, receiving_facility=receiving_facility, version=version,
-                      processing_id="Q" if report.is_qc else "P")]
+                      processing_id="T" if simulated else "Q" if report.is_qc else "P")]
     name = "^".join([escape(p.name.family), escape(p.name.given), escape(p.name.middle)]).rstrip("^")
     ids = "~".join(f"{escape(i)}^^^LAB^MR" for i in ([p.id] if p.id else []) + p.alternate_ids)
     segs.append("|".join(["PID", "1", "", ids, "", name, "", p.birth_date.replace("-", ""), p.sex]))

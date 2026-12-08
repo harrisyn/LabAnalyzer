@@ -29,6 +29,9 @@ log = logging.getLogger("labsync.config")
 CONFIG_VERSION = 2
 KEYRING_MARKER = "__keyring__"
 KEYRING_SERVICE = "LabSync"
+# Simulation mode keeps its own copies of keys and passwords, so a key entered while simulating
+# (a test environment's setup code, say) never replaces the one live deliveries use.
+SIMULATION_KEYRING_SERVICE = "LabSync-Simulation"
 SECRET_FIELDS = ("api_key", "token", "password", "client_secret")
 
 TRANSPORT_TYPES = ("tcp_server", "tcp_client", "serial")
@@ -159,7 +162,12 @@ class ConfigError(ValueError):
 
 
 class SecretStore:
-    def __init__(self, enabled: bool = True):
+    def __init__(self, enabled: bool = True, service: str | None = None):
+        if service is None:
+            from . import paths
+
+            service = SIMULATION_KEYRING_SERVICE if paths.simulation_active() else KEYRING_SERVICE
+        self.service = service
         self._kr = None
         if enabled and not os.environ.get("LABSYNC_NO_KEYRING"):
             try:
@@ -180,7 +188,7 @@ class SecretStore:
         if self._kr is None:
             return ""
         try:
-            return self._kr.get_password(KEYRING_SERVICE, key) or ""
+            return self._kr.get_password(self.service, key) or ""
         except Exception:
             log.warning("could not read secret %s from the credential store", key)
             return ""
@@ -190,10 +198,10 @@ class SecretStore:
             return False
         try:
             if value:
-                self._kr.set_password(KEYRING_SERVICE, key, value)
+                self._kr.set_password(self.service, key, value)
             else:
                 try:
-                    self._kr.delete_password(KEYRING_SERVICE, key)
+                    self._kr.delete_password(self.service, key)
                 except Exception:
                     pass
             return True

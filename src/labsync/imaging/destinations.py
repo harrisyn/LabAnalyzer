@@ -24,7 +24,8 @@ from dataclasses import dataclass
 
 import requests
 
-from .. import __version__
+from .. import __version__, paths
+from ..outbound.formats import SIMULATION_HEADER
 
 logger = logging.getLogger(__name__)
 
@@ -238,6 +239,8 @@ class DicomWebDestination:
 
     def _headers(self, accept: str = "application/dicom+json") -> dict:
         h = {"User-Agent": f"LabSync/{__version__} (imaging)", "Accept": accept, **(self.spec.get("headers") or {})}
+        if paths.simulation_active():
+            h[SIMULATION_HEADER] = "true"
         auth = self.spec.get("auth") or {}
         method = auth.get("method", "none")
         if method == "bearer" and auth.get("token"):

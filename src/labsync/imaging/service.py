@@ -78,8 +78,9 @@ class ImagingSettings:
 
 
 class ImagingService:
-    def __init__(self, cfg: dict[str, Any], home: Path):
+    def __init__(self, cfg: dict[str, Any], home: Path, listen: bool = True):
         self.home = Path(home)
+        self.listen = listen  # False in simulation mode: images come from the simulator, never the network
         self.home.mkdir(parents=True, exist_ok=True)
         self.settings = ImagingSettings(cfg, self.home / "state.json")
         self.store = Store(self.home / "imaging.db")
@@ -133,7 +134,8 @@ class ImagingService:
         recovered = self.receiver.reconcile()
         if recovered:
             log.warning("re-queued %d image(s) found on disk after a restart", recovered)
-        self.receiver.start()
+        if self.listen:
+            self.receiver.start()
         self.forwarder = Forwarder(self.store, self.settings, self.destinations)
         self.forwarder.start()
         self._cleanup = threading.Thread(target=self._cleanup_loop, name="imaging-cleanup", daemon=True)
@@ -156,7 +158,7 @@ class ImagingService:
         self.settings.replace_config(cfg)
         if not self.running:
             return
-        if any(old_listen[k] != self.settings.get(k) for k in LISTEN_KEYS):
+        if self.listen and any(old_listen[k] != self.settings.get(k) for k in LISTEN_KEYS):
             self.receiver.start()
         if old_dests != self.settings.get("destinations") or old_plugins != cfg.get("plugins"):
             self.forwarder.reload()

@@ -177,8 +177,10 @@ class HttpSender(Sender):
         url = self.url_for(report, ctx)
         method = str(self.dest.get("method", "POST")).upper()
         for attempt in range(2):
-            headers = await self._headers(session, {"Content-Type": ctype, "Idempotency-Key": report.id,
-                                                           "X-LabSync-Report-Id": report.id})
+            extra = {"Content-Type": ctype, "Idempotency-Key": report.id, "X-LabSync-Report-Id": report.id}
+            if formats.simulated(ctx):
+                extra[formats.SIMULATION_HEADER] = "true"
+            headers = await self._headers(session, extra)
             try:
                 async with session.request(method, url, data=json.dumps(body, default=str), headers=headers,
                                            ssl=self._ssl) as resp:
@@ -265,7 +267,7 @@ class MllpSender(Sender):
         text = hl7.report_to_oru(
             report, device_name=ctx.get("device_name", ""), sending_facility=self.dest.get("sending_facility", ""),
             receiving_app=self.dest.get("receiving_app", ""), receiving_facility=self.dest.get("receiving_facility", ""),
-            version=self.dest.get("hl7_version", "2.5.1"))
+            version=self.dest.get("hl7_version", "2.5.1"), simulated=formats.simulated(ctx))
         async with self._lock:
             await self._connect()
             assert self._writer is not None and self._reader is not None
@@ -318,9 +320,10 @@ class FileSender(Sender):
     async def send(self, report: Report, ctx: dict[str, Any]) -> tuple[int | None, str]:
         folder = Path(self.dest.get("folder", "")).expanduser()
         fmt = self.dest.get("format", "json")
-        stem = _unsafe.sub("_", f"{ctx.get('device_name', 'device')}_{report.specimen.id or 'nospecimen'}_{report.id[:8]}")
+        stem = _unsafe.sub("_", f"{'SIMULATED_' if formats.simulated(ctx) else ''}{ctx.get('device_name', 'device')}_{report.specimen.id or 'nospecimen'}_{report.id[:8]}")
         if fmt == "hl7":
-            content, ext = hl7.report_to_oru(report, device_name=ctx.get("device_name", "")), "hl7"
+            content, ext = hl7.report_to_oru(report, device_name=ctx.get("device_name", ""),
+                                             simulated=formats.simulated(ctx)), "hl7"
         elif fmt == "csv":
             content, ext = formats.csv_rows(report, ctx), "csv"
         elif fmt == "fhir":

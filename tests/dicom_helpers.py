@@ -83,6 +83,7 @@ class FakeSerenity:
         self.flaky_seen: set = set()
         self.lab_results: list[dict] = []
         self.hold_release: set = set()  # accession numbers whose order now exists
+        self.headers: list[dict] = []  # every request's path and headers (lower-case names)
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -100,6 +101,7 @@ class FakeSerenity:
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(length)
+                outer.headers.append({"path": self.path, **{k.lower(): v for k, v in self.headers.items()}})
                 if self.headers.get("X-Device-Key") != KEY:
                     return self._reply(401, {"detail": "bad key"})
                 if outer.status_override:

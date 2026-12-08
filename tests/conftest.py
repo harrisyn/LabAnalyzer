@@ -35,8 +35,12 @@ class FakeLink:
 
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path, monkeypatch):
+    from labsync import paths
+
     monkeypatch.setenv("LABSYNC_HOME", str(tmp_path / "home"))
+    paths.set_simulation(False)
     yield
+    paths.set_simulation(False)  # a test that simulated must not leave the process simulating
 
 
 def make_ctx(options: dict | None = None, orders=None):
