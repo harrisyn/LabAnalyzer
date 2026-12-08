@@ -141,55 +141,60 @@ class Receiver:
                 return STATUS_OUT_OF_RESOURCES
             ds = event.dataset
             ds.file_meta = event.file_meta
-            sop_uid = _tag(ds, "SOPInstanceUID")
-            if not sop_uid:
+            if not _tag(ds, "SOPInstanceUID"):
                 return STATUS_CANNOT_UNDERSTAND
-            study_uid = _tag(ds, "StudyInstanceUID") or "unknown-study"
-            day = time.strftime("%Y%m%d")
-            folder = self.images_dir / day / _SAFE.sub("_", study_uid)[:64]
-            folder.mkdir(parents=True, exist_ok=True)
-            final = folder / f"{_SAFE.sub('_', sop_uid)[:96]}.dcm"
-            if final.exists():
-                final = folder / f"{_SAFE.sub('_', sop_uid)[:80]}-{uuid.uuid4().hex[:8]}.dcm"
-            tmp = folder / f".{uuid.uuid4().hex}.part"
-            # The exact bytes the modality sent (file meta + dataset): never re-encoded
-            raw = event.encoded_dataset(include_meta=True)
-            with open(tmp, "wb") as fh:
-                fh.write(raw)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, final)
-            fsync_dir(folder)
-
             requestor = event.assoc.requestor
-            meta = {
-                "sop_instance_uid": sop_uid,
-                "sop_class_uid": _tag(ds, "SOPClassUID"),
-                "study_instance_uid": study_uid,
-                "series_instance_uid": _tag(ds, "SeriesInstanceUID"),
-                "accession_number": _tag(ds, "AccessionNumber"),
-                "patient_id": _tag(ds, "PatientID"),
-                "patient_name": _tag(ds, "PatientName").replace("^", " ").strip(),
-                "study_description": _tag(ds, "StudyDescription"),
-                "modality": _tag(ds, "Modality"),
-                "calling_ae": str(requestor.ae_title or "").strip(),
-                "peer_ip": str(requestor.address or ""),
-                "path": str(final),
-                "size": len(raw),
-            }
-            _, superseded_path = self.store.add_instance(meta, self.destinations())
-            if superseded_path:
-                try:
-                    os.remove(superseded_path)
-                except OSError:
-                    pass
-            self.last_received_at = time.time()
-            if self.on_received:
-                self.on_received()
+            # The exact bytes the modality sent (file meta + dataset): never re-encoded
+            self.keep(event.encoded_dataset(include_meta=True), ds, str(requestor.ae_title or "").strip(),
+                      str(requestor.address or ""))
             return STATUS_SUCCESS
         except Exception:
             logger.exception("C-STORE failed")
             return STATUS_OUT_OF_RESOURCES
+
+    def keep(self, raw: bytes, ds, calling_ae: str, peer_ip: str) -> int:
+        """Write one instance to disk and queue it for every destination. ``raw`` is the Part 10 file.
+        Used for C-STORE and for images made by the simulator. Returns the instance's row id."""
+        sop_uid = _tag(ds, "SOPInstanceUID")
+        study_uid = _tag(ds, "StudyInstanceUID") or "unknown-study"
+        day = time.strftime("%Y%m%d")
+        folder = self.images_dir / day / _SAFE.sub("_", study_uid)[:64]
+        folder.mkdir(parents=True, exist_ok=True)
+        final = folder / f"{_SAFE.sub('_', sop_uid)[:96]}.dcm"
+        if final.exists():
+            final = folder / f"{_SAFE.sub('_', sop_uid)[:80]}-{uuid.uuid4().hex[:8]}.dcm"
+        tmp = folder / f".{uuid.uuid4().hex}.part"
+        with open(tmp, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, final)
+        fsync_dir(folder)
+        meta = {
+            "sop_instance_uid": sop_uid,
+            "sop_class_uid": _tag(ds, "SOPClassUID"),
+            "study_instance_uid": study_uid,
+            "series_instance_uid": _tag(ds, "SeriesInstanceUID"),
+            "accession_number": _tag(ds, "AccessionNumber"),
+            "patient_id": _tag(ds, "PatientID"),
+            "patient_name": _tag(ds, "PatientName").replace("^", " ").strip(),
+            "study_description": _tag(ds, "StudyDescription"),
+            "modality": _tag(ds, "Modality"),
+            "calling_ae": calling_ae,
+            "peer_ip": peer_ip,
+            "path": str(final),
+            "size": len(raw),
+        }
+        instance_id, superseded_path = self.store.add_instance(meta, self.destinations())
+        if superseded_path:
+            try:
+                os.remove(superseded_path)
+            except OSError:
+                pass
+        self.last_received_at = time.time()
+        if self.on_received:
+            self.on_received()
+        return instance_id
 
     # ── who is connected ──────────────────────────────────────────────────
 

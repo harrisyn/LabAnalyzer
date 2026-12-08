@@ -7,6 +7,7 @@ built once and raised when picked; each refreshes only while it is visible.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import csv
 import logging
@@ -23,13 +24,14 @@ from datetime import UTC, datetime, timedelta
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
-from .. import __version__, paths, plugins, updater
+from .. import __version__, paths, plugins, simulation, updater
 from ..config import ConfigManager, new_destination, new_device, validate
 from ..devices.catalog import find_profile
 from ..engine import Engine
 from ..logging_setup import log_feed
 from ..storage.db import Database
 from ..transport.runner import DeviceStatus
+from . import simulation as simview
 from . import theme
 from .common import PAD, bind_context_menu, copy_text, local_ts, make_tree, one_line, replace_rows
 from .device_grid import DeviceGrid
@@ -83,8 +85,11 @@ class MainWindow:
         self.current = "Instruments"
         self._show_requests: queue.SimpleQueue[threading.Event] = queue.SimpleQueue()
         self._quit_requested = threading.Event()
+        self.simulating = paths.simulation_active()
+        self._sim_dialog: simview.SimulationDialog | None = None
+        self._ui_calls: queue.SimpleQueue = queue.SimpleQueue()  # work handed back from the engine thread
 
-        root.title(self.cfg.get("app_name", "LabSync"))
+        root.title(simview.title_for(self.cfg.get("app_name", "LabSync"), self.simulating))
         # Sized for the screen: 1320x800 at 100 %, larger on high-DPI screens, never more than fits
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         root.geometry(f"{min(theme.px(1320), int(sw * 0.9))}x{min(theme.px(800), int(sh * 0.88))}")
@@ -104,8 +109,15 @@ class MainWindow:
         self._build()
         theme.on_change(self._recolor)
         self._recolor()
-        self.tray = Tray(str(paths.resource_path("icon.png")), "LabSync", self.show,
+        tray_icon, tray_title = str(paths.resource_path("icon.png")), "LabSync"
+        if self.simulating:
+            tray_icon = simview.tray_icon(tray_icon, paths.simulation_home() / "tray-simulation.png")
+            tray_title = "LabSync - SIMULATION (test data only)"
+        self.tray = Tray(tray_icon, tray_title, self.show,
                          lambda: self.root.after(0, self.quit))  # menu runs on the tray thread
+        if self.simulating:  # also when it starts hidden in the tray at sign-in
+            self.root.after(3000, lambda: self.tray.notify(
+                "LabSync is in SIMULATION mode: analyzers are not being received.", "LabSync - SIMULATION"))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         # Windows sign-out, shutdown and the installer's Restart Manager send WM_QUERYENDSESSION,
         # which Tk turns into WM_SAVE_YOURSELF. Quit for real then; closing only hides to the tray.
@@ -133,7 +145,13 @@ class MainWindow:
         self._menu.add_command(label="Settings…", command=self.edit_settings, accelerator="Ctrl+,")
         self._menu.add_command(label="Imaging settings…", command=self.edit_imaging)
         self._menu.add_separator()
-        self._menu.add_command(label="Open data folder", command=lambda: _open_path(paths.app_home()))
+        if self.simulating:
+            self._menu.add_command(label="Make test data…", command=self.make_test_data)
+            self._menu.add_command(label="Turn off simulation mode…", command=self.leave_simulation)
+        else:
+            self._menu.add_command(label="Simulation mode…", command=self.enter_simulation)
+        self._menu.add_separator()
+        self._menu.add_command(label="Open data folder", command=lambda: _open_path(paths.data_home()))
         self._menu.add_command(label="Open log folder", command=lambda: _open_path(paths.log_dir()))
         self._menu.add_separator()
         self._menu.add_command(label="Check for updates…", command=lambda: self.check_updates(silent=False))
@@ -147,6 +165,9 @@ class MainWindow:
             menubar.add_cascade(label="LabSync", menu=self._menu)
             r.config(menu=menubar)
 
+        if self.simulating:  # across the whole top, above the sidebar and pages, and never hidden
+            self.banner = simview.Banner(r, self.make_test_data, self.leave_simulation)
+            self.banner.pack(side="top", fill="x")
         self._build_sidebar()
         main = ttk.Frame(r, padding=(PAD * 3, PAD * 2.5, PAD * 3, PAD))
         main.pack(side="left", fill="both", expand=True)
@@ -172,7 +193,8 @@ class MainWindow:
         status.pack(fill="x", side="bottom", pady=(PAD // 2, 0))
         self.l_status = ttk.Label(status, text="", style="Hint.TLabel")
         self.l_status.pack(side="left")
-        ttk.Label(status, text=f"LabSync {__version__} · {paths.app_home()}", style="Hint.TLabel").pack(side="right")
+        where = f"SIMULATION data: {paths.data_home()}" if self.simulating else str(paths.app_home())
+        ttk.Label(status, text=f"LabSync {__version__} · {where}", style="Hint.TLabel").pack(side="right")
 
         self.content = ttk.Frame(main)
         self.content.pack(fill="both", expand=True, pady=(PAD, 0))
@@ -271,8 +293,9 @@ class MainWindow:
         head.pack(fill="x", pady=(0, PAD))
         left = ttk.Frame(head)
         left.pack(side="left")
-        ttk.Label(left, text=title, style="Title.TLabel").pack(anchor="w")
-        ttk.Label(left, text=subtitle, style="Subtitle.TLabel").pack(anchor="w")
+        ttk.Label(left, text=f"{title} (simulated)" if self.simulating else title, style="Title.TLabel").pack(anchor="w")
+        ttk.Label(left, text=f"Test data only · {subtitle}" if self.simulating else subtitle,
+                  style="Subtitle.TLabel").pack(anchor="w")
         actions = ttk.Frame(head)
         actions.pack(side="right", anchor="s")
         card = ttk.Frame(page, style="Card.TFrame", padding=theme.CARD_PAD)
@@ -473,6 +496,15 @@ class MainWindow:
                 log.exception("could not show the window")
             else:
                 done.set()
+        while True:
+            try:
+                call = self._ui_calls.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                call()
+            except Exception:
+                log.exception("window update failed")
         changed_devices = False
         try:
             for _ in range(500):
@@ -725,8 +757,13 @@ class MainWindow:
                     hint += f" · only {', '.join(allowed[:3])}" + ("…" if len(allowed) > 3 else "")
                 peers_title, empty = "Connected devices", "No analyzer connected"
             state = st.state if st else "stopped"
+            if self.simulating:
+                endpoint, hint = "Simulated: no port or cable is opened", "Use Make test data… for results"
+                empty = "Real analyzers are not received while simulating"
             if not enabled:
                 label, tone = "Paused", "neutral"
+            elif self.simulating:
+                label, tone = "Simulated", "warn"
             else:
                 label = STATE_LABELS.get(state, state)
                 tone = {"connected": "ok", "error": "danger", "listening": "neutral", "connecting": "warn",
@@ -752,7 +789,9 @@ class MainWindow:
         if img_cfg.get("enabled"):
             status = self.engine.imaging_status()
             if status is not None:
-                if status["error"]:
+                if self.simulating and status["running"]:
+                    label, tone = "Simulated", "warn"
+                elif status["error"]:
                     label, tone = "Error", "danger"
                 elif status["running"] and status["listening_on"]:
                     label, tone = ("Receiving", "ok") if status.get("connected") else ("Waiting for images", "neutral")
@@ -769,7 +808,8 @@ class MainWindow:
                 tiles.append(Tile(
                     key="__imaging__", kind="imaging", title="Imaging (DICOM)",
                     subtitle="CT, MRI, X-ray and ultrasound devices", state=label, tone=tone,
-                    endpoint=f"Listening on port {img_cfg.get('port')}", endpoint_hint=hint,
+                    endpoint="Simulated: no DICOM port is opened" if self.simulating
+                    else f"Listening on port {img_cfg.get('port')}", endpoint_hint=hint,
                     peers_title="Sending now", peers=peers, peers_empty="No device sending right now",
                     stats=" · ".join(stats), problem=status["error"] or ""))
         return tiles
@@ -792,6 +832,8 @@ class MainWindow:
             st = self.statuses.get(d["id"])
             enabled = d.get("enabled", True)
             state = "Disabled" if not enabled else STATE_LABELS.get(st.state, st.state) if st else "Stopped"
+            if self.simulating:
+                link, state = "simulated (no port)", "Simulated" if enabled else state
             detail = ", ".join(st.peers) if st and st.peers else (st.detail if st else "")
             tags: tuple[str, ...] = ()
             if not enabled:
@@ -1115,14 +1157,17 @@ class MainWindow:
             fut.add_done_callback(lambda f: self.root.after(300, self.refresh_delivery))
 
     def edit_settings(self) -> None:
-        dlg = SettingsDialog(self.root, self.cfg, self.mgr.secrets.available)
+        dlg = SettingsDialog(self.root, self.cfg, self.mgr.secrets.available, simulating=self.simulating)
         self.root.wait_window(dlg)
+        if dlg.simulation_requested:
+            self.leave_simulation() if self.simulating else self.enter_simulation()
+            return
         if dlg.result:
             old_theme = self.cfg.get("theme")
             old_size = self.cfg.get("list_text_size")
             if self._commit(dlg.result):
                 logging.getLogger("labsync").setLevel(self.cfg.get("log_level", "INFO"))
-                self.root.title(self.cfg.get("app_name", "LabSync"))
+                self.root.title(simview.title_for(self.cfg.get("app_name", "LabSync"), self.simulating))
                 self.l_instance.configure(text=self.cfg.get("instance_id", ""))
                 if self.cfg.get("theme") != old_theme or self.cfg.get("list_text_size") != old_size:
                     theme.apply(self.root, self.cfg.get("theme", "system"), self.cfg.get("list_text_size", "normal"))
@@ -1144,8 +1189,11 @@ class MainWindow:
             self.engine.call(self.engine.resend_reports([int(rid)], dest_id))
             self._dirty["results"] = True
 
-        ReportWindow(self.root, report, {"device": self._device_name(row["device_id"]), "received_at": row["received_at"]},
-                     raw, self.db.report_delivery(int(rid)), dests, resend)
+        win = ReportWindow(self.root, report, {"device": self._device_name(row["device_id"]),
+                                               "received_at": row["received_at"]},
+                           raw, self.db.report_delivery(int(rid)), dests, resend)
+        if self.simulating:
+            win.title(f"SIMULATED (test data) · {win.title()}")
 
     def _show_failure(self) -> None:
         """Full error text of the selected failed delivery, under the list."""
@@ -1338,7 +1386,100 @@ class MainWindow:
 
     def about(self) -> None:
         messagebox.showinfo("About LabSync", f"LabSync {__version__}\n\nLaboratory instrument integration.\n"
-                                             f"Data folder: {paths.app_home()}", parent=self.root)
+                                             f"Data folder: {paths.data_home()}"
+                                             + ("\n\nSIMULATION MODE (test data only)" if self.simulating else ""),
+                            parent=self.root)
+
+    # ================================================================== simulation
+    def enter_simulation(self) -> None:
+        if self.simulating:
+            return
+        dlg = simview.ConfirmSimulation(self.root)
+        self.root.wait_window(dlg)
+        if dlg.result:
+            self._switch_mode(True)
+
+    def leave_simulation(self) -> None:
+        if self.simulating and simview.confirm_leave(self.root):
+            self._switch_mode(False)
+
+    def _switch_mode(self, on: bool) -> None:
+        try:
+            simulation.set_mode(on)
+        except Exception as exc:
+            log.exception("could not switch simulation mode")
+            messagebox.showerror("LabSync", f"Could not switch simulation mode: {exc}", parent=self.root)
+            return
+        log.warning("simulation mode turned %s; restarting", "on" if on else "off")
+        try:
+            kw: dict[str, Any] = {"close_fds": True}
+            if sys.platform == "win32":
+                kw["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                kw["start_new_session"] = True
+            subprocess.Popen(simulation.relaunch_command(os.getpid()), **kw)  # noqa: S603
+        except Exception as exc:
+            log.exception("could not restart LabSync")
+            messagebox.showinfo("LabSync", f"Simulation mode is now {'on' if on else 'off'}. LabSync could not "
+                                f"restart itself ({exc}); start it again to switch.", parent=self.root)
+        self.quit()
+
+    def make_test_data(self) -> None:
+        if not self.simulating:
+            return
+        if self._sim_dialog is not None and self._sim_dialog.winfo_exists():
+            self._sim_dialog.lift()
+            return
+        self._sim_dialog = simview.SimulationDialog(self.root, self.cfg.get("devices", []), self.engine.imaging_on,
+                                                    self._sim_lab, self._sim_images)
+
+    def _sim_status(self, text: str) -> None:
+        dlg = self._sim_dialog
+        if dlg is not None and dlg.winfo_exists():
+            dlg.status(text)
+        self.l_status.configure(text=text)
+
+    def _sim_lab(self, device: dict[str, Any], count: int, samples: list[str], patient: str, abnormal: float) -> None:
+        engine = self.engine
+
+        async def run() -> int:
+            loop = asyncio.get_running_loop()
+            msgs = await loop.run_in_executor(None, lambda: simulation.lab_messages(
+                device, count, sample_ids=samples, patient_id=patient, abnormal_rate=abnormal))
+            for m in msgs:
+                await engine.inject(m, device)
+            return sum(len(m.reports) for m in msgs)
+
+        def done(fut) -> None:
+            try:
+                n = fut.result()
+                text = f"Made {n} simulated result(s) for {device.get('name')}; they are being sent now (Delivery page)."
+            except Exception as exc:
+                log.exception("simulation failed")
+                text = f"Could not make test results: {exc}"
+            self._ui_calls.put(lambda: (self._sim_status(text), self._dirty.update(results=True, delivery=True)))
+
+        self.engine.call(run()).add_done_callback(done)
+
+    def _sim_images(self, modality: str, images: int, accession: str, patient: str) -> None:
+        engine = self.engine
+
+        async def run() -> int:
+            loop = asyncio.get_running_loop()
+            items = await loop.run_in_executor(None, lambda: simulation.dicom_study(
+                modality, images, accession=accession, patient_id=patient))
+            return await engine.inject_images(items)
+
+        def done(fut) -> None:
+            try:
+                n = fut.result()
+                text = f"Made a simulated {modality} study ({n} image(s)); it is being sent now (Imaging page)."
+            except Exception as exc:
+                log.exception("simulation failed")
+                text = f"Could not make test images: {exc}"
+            self._ui_calls.put(lambda: (self._sim_status(text), self._dirty.update(imaging=True)))
+
+        self.engine.call(run()).add_done_callback(done)
 
     def show(self) -> None:
         self.root.after(0, self._bring_to_front)
@@ -1412,7 +1553,9 @@ def _open_path(path) -> None:
 
 def run(mgr: ConfigManager, minimized: bool = False, instance=None) -> int:
     cfg = mgr.data
-    db = Database(paths.database_file())
+    from ..app import open_database
+
+    db = open_database()
     engine = Engine(cfg, db)
     engine.start_in_thread()
     if sys.platform == "win32":

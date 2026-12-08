@@ -6,6 +6,7 @@
     labsync parse FILE --profile sysmex_xn_l   parse a captured byte stream and print JSON
     labsync check-config         validate the configuration file
     labsync quit                 ask a running LabSync to exit (the installer runs this before upgrading)
+    labsync simulation status|on|off   protected simulation mode (separate data; see labsync.simulation)
 """
 
 from __future__ import annotations
@@ -18,9 +19,10 @@ import os
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 
-from . import __version__, paths
+from . import __version__, paths, simulation
 from .config import ConfigManager, validate
 from .instance import (
     LOCK_NAME,
@@ -95,16 +97,57 @@ def cmd_quit(args) -> int:
     return 1 if state == "running" else 0
 
 
+def cmd_simulation(args) -> int:
+    home = paths.app_home()
+    on = simulation.requested(home)
+    if args.action == "status":
+        since = simulation.started_at_text(home)
+        print(f"simulation mode is {'ON' if on else 'off'}" + (f" (since {since})" if on and since else ""))
+        if on:
+            print(f"simulation data: {paths.simulation_home()}")
+        return 0
+    want = args.action == "on"
+    if want == on:
+        print(f"simulation mode is already {'on' if on else 'off'}")
+        return 0
+    if not args.yes:
+        if want:
+            print("Simulation mode keeps its own settings and data. While it is on, analyzers and imaging devices\n"
+                  "are NOT received, and only simulated results are sent (marked as simulated).")
+            answer = input(f"Type {simulation.CONFIRM_WORD} to turn it on: ")
+            if answer.strip() != simulation.CONFIRM_WORD:
+                print("not changed")
+                return 1
+        else:
+            if input("Turn simulation mode off and go back to real data? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("not changed")
+                return 1
+    simulation.set_mode(want, home)
+    log.warning("simulation mode turned %s from the command line", "on" if want else "off")
+    print(f"simulation mode turned {'on' if want else 'off'}; it takes effect the next time LabSync starts")
+    if read_info(home).get("pid"):
+        print("LabSync is running now: restart it (labsync-cli quit, then start LabSync) to switch")
+    return 0
+
+
+def open_database():
+    from .storage.db import LIVE, SIMULATION, Database
+
+    return Database(paths.database_file(), data_space=SIMULATION if paths.simulation_active() else LIVE)
+
+
 def run_headless(args, server: InstanceServer | None = None) -> int:
     from .engine import Engine
-    from .storage.db import Database
 
     mgr, cfg = _load(args)
     configure_logging(paths.log_dir(), cfg.get("log_level", "INFO"))
+    if paths.simulation_active():
+        log.warning("SIMULATION MODE: separate data in %s; no analyzer or DICOM port is opened",
+                    paths.simulation_home())
     problems = validate(cfg)
     for p in problems:
         log.warning("configuration: %s", p)
-    db = Database(paths.database_file())
+    db = open_database()
     engine = Engine(cfg, db)
 
     async def main() -> None:
@@ -160,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", help="path to config.json")
     parser.add_argument("--headless", action="store_true", help="run without the GUI")
     parser.add_argument("--minimized", action="store_true", help="start hidden in the tray")
+    parser.add_argument("--after-pid", type=int, help=argparse.SUPPRESS)  # relaunch: wait for this process to end
     sub = parser.add_subparsers(dest="command")
     pp = sub.add_parser("profiles", help="list instrument profiles")
     pp.add_argument("--markdown", action="store_true", help="print a Markdown table")
@@ -168,6 +212,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--profile", default="generic_astm")
     p.add_argument("--options", help="JSON object of option overrides")
     sub.add_parser("check-config", help="validate the configuration")
+    sm = sub.add_parser("simulation", help="show or switch protected simulation mode")
+    sm.add_argument("action", choices=["status", "on", "off"], nargs="?", default="status")
+    sm.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     q = sub.add_parser("quit", help="ask a running LabSync to exit (used by the installer)")
     q.add_argument("--wait", type=float, default=30, help="seconds to wait for it to exit")
     q.add_argument("--force", action="store_true", help="end it if it does not exit in time")
@@ -175,6 +222,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.home:
         os.environ["LABSYNC_HOME"] = args.home
+    # Decided once, before anything is opened: this process uses either the real or the simulation data
+    paths.set_simulation(simulation.requested())
+    if args.command == "simulation":
+        return cmd_simulation(args)
     if args.command == "profiles":
         return cmd_profiles(args)
     if args.command == "parse":
@@ -185,14 +236,23 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_quit(args)
 
     home = paths.app_home()
+    if args.after_pid:
+        _wait_for_exit(args.after_pid)
     lock = SingleInstance(home / LOCK_NAME)
     if not lock.acquire():
         rc = _already_running(lock, home, args)
         if rc is not None:
             return rc
     server = InstanceServer(home, "headless" if args.headless else "gui")
+    from .storage.db import DataSpaceError
+
     try:
         rc = run_headless(args, server) if args.headless else run_gui(args, server)
+    except DataSpaceError as exc:
+        log.error("%s", exc)
+        _tell(f"LabSync did not start: {exc}.\n\nSimulated and real results are kept apart on purpose. "
+              "Check the data folder, or switch simulation mode with: labsync-cli simulation status")
+        rc = 4
     finally:
         lock.release()
     if argv is None:
@@ -245,6 +305,13 @@ def _already_running(lock: SingleInstance, home: Path, args) -> int | None:
     _tell(f"LabSync could not end process {pid}. End LabSync.exe in Task Manager (Ctrl+Shift+Esc) "
           "and start LabSync again.")
     return 3
+
+
+def _wait_for_exit(pid: int, timeout: float = 45.0) -> None:
+    """A relaunch (after switching simulation mode) starts before the old copy has finished quitting."""
+    deadline = time.monotonic() + timeout
+    while pid != os.getpid() and pid_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.2)
 
 
 def _tell(message: str) -> None:

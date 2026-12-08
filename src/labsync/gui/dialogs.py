@@ -546,9 +546,10 @@ class DestinationDialog(_Dialog):
 
 
 class SettingsDialog(_Dialog):
-    def __init__(self, parent: tk.Misc, cfg: dict[str, Any], keyring_available: bool):
+    def __init__(self, parent: tk.Misc, cfg: dict[str, Any], keyring_available: bool, simulating: bool = False):
         super().__init__(parent, "Settings")
         self.cfg = copy.deepcopy(cfg)
+        self.simulation_requested = False
         nb = ttk.Notebook(self.body)
         nb.pack(fill="both", expand=True)
         f = Form(nb, padding=PAD * 1.5)
@@ -574,6 +575,13 @@ class SettingsDialog(_Dialog):
         self.v_ret = tk.StringVar(value=str(cfg.get("retention_days", 0)))
         f.add("Keep data (days)", ttk.Entry(f, textvariable=self.v_ret, width=8),
               hint="0 keeps everything. Undelivered results are never purged.")
+        f.section("Simulation mode")
+        f.add("", ttk.Button(f, text="Turn off simulation mode…" if simulating else "Turn on simulation mode…",
+                             command=self._simulation),
+              hint=("ON: LabSync is using test data only. Turning it off restarts LabSync with the real data; "
+                    "nothing simulated is sent again." if simulating else
+                    "Test sending to Serenity with made-up results and images. Uses separate settings and data, "
+                    "stops receiving analyzers while on, and asks you to confirm. LabSync restarts to switch."))
 
         f = Form(nb, padding=PAD * 1.5)
         nb.add(f, text="Appearance")
@@ -637,6 +645,11 @@ class SettingsDialog(_Dialog):
             ttk.Label(f, text="No OS credential store was found; secrets are kept in the config file (owner-only).",
                       style="Hint.TLabel").grid(row=99, column=0, columnspan=2, sticky="w", pady=(PAD, 0))
         self.finish_layout()
+
+    def _simulation(self) -> None:
+        """Close without saving; the window then asks for confirmation and restarts."""
+        self.simulation_requested = True
+        self.destroy()
 
     def _plugin_toggled(self, pid: str) -> None:
         if pid in self.plugin_panels:

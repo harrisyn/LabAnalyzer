@@ -104,7 +104,20 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE INDEX IF NOT EXISTS ix_outbox_due ON outbox(destination_id, status, next_attempt_at);
 CREATE INDEX IF NOT EXISTS ix_outbox_status ON outbox(status, last_attempt_at);
 CREATE INDEX IF NOT EXISTS ix_reports_device ON reports(device_id, received_at);
+
+CREATE TABLE IF NOT EXISTS labsync_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
 """
+
+LIVE = "live"
+SIMULATION = "simulation"
+DATA_SPACES = (LIVE, SIMULATION)
+
+
+class DataSpaceError(RuntimeError):
+    """A database was opened from the wrong data space (simulation data in normal mode, or the reverse)."""
 
 
 def _now() -> str:
@@ -133,8 +146,16 @@ def report_from_json(data: dict[str, Any]) -> Report:
 
 
 class Database:
-    def __init__(self, path: Path | str):
+    """``data_space`` is ``"live"`` or ``"simulation"``. It is written into the file the first time
+    it is opened and checked every time after, so simulated results can never be read, retried or
+    resent by a LabSync in normal mode (and real results never by one that is simulating), even if
+    a file is copied or a folder setting goes wrong."""
+
+    def __init__(self, path: Path | str, data_space: str = LIVE):
+        if data_space not in DATA_SPACES:
+            raise ValueError(f"unknown data space {data_space!r}")
         self.path = str(path)
+        self.data_space = data_space
         self._lock = threading.RLock()
         self._local = threading.local()
         self._readers: list[sqlite3.Connection] = []
@@ -148,6 +169,22 @@ class Database:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(SCHEMA)
             self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            try:
+                self._claim_data_space()
+            except Exception:
+                self._conn.close()
+                raise
+
+    def _claim_data_space(self) -> None:
+        row = self._conn.execute("SELECT value FROM labsync_meta WHERE key='data_space'").fetchone()
+        if row is None:
+            if self.data_space == SIMULATION and self._conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone():
+                # A file that already holds results but was never marked is a normal-mode database
+                raise DataSpaceError(f"{self.path} holds real results; it cannot be used for simulation")
+            self._conn.execute("INSERT INTO labsync_meta (key, value) VALUES ('data_space', ?)", (self.data_space,))
+        elif row["value"] != self.data_space:
+            raise DataSpaceError(f"{self.path} belongs to the {row['value']} data space, not {self.data_space}; "
+                                 "simulated and real results are never mixed")
 
     def close(self) -> None:
         with self._lock:

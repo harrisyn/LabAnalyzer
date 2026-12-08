@@ -19,6 +19,7 @@ import concurrent.futures
 import contextlib
 import copy
 import dataclasses
+import functools
 import logging
 import queue
 import threading
@@ -35,7 +36,7 @@ from .outbound.orders import make_order_source
 from .outbound.senders import make_sender
 from .protocols import handler_for
 from .protocols.base import SessionContext
-from .storage.db import Database
+from .storage.db import LIVE, SIMULATION, Database
 from .transport.runner import DeviceRunner, DeviceStatus
 
 log = logging.getLogger("labsync.engine")
@@ -49,6 +50,10 @@ class Engine:
     def __init__(self, config: dict[str, Any], db: Database, imaging_home: Path | None = None):
         self.config = copy.deepcopy(config)
         self.db = db
+        # Simulation mode follows the data space of the database, so the two can never disagree:
+        # no instrument or DICOM listener opens, and everything sent is marked as test data.
+        self.simulation = getattr(db, "data_space", LIVE) == SIMULATION
+        self._sim_devices: dict[str, dict[str, Any]] = {}  # simulated models that aren't configured instruments
         if imaging_home is None and db.path != ":memory:":
             imaging_home = Path(db.path).parent / "imaging"
         self.imaging_home = imaging_home
@@ -206,7 +211,8 @@ class Engine:
         if wanted and self.imaging is None:
             from .imaging.service import ImagingService  # pynetdicom is only loaded when imaging is used
 
-            self.imaging = await loop.run_in_executor(None, ImagingService, self.config, self.imaging_home)
+            self.imaging = await loop.run_in_executor(None, functools.partial(
+                ImagingService, self.config, self.imaging_home, listen=not self.simulation))
             self.imaging.on_change = lambda: self._publish_threadsafe("imaging", None)
         if self.imaging is None:
             return
@@ -324,6 +330,10 @@ class Engine:
             await self._start_device(dev)
 
     async def _start_device(self, dev: dict[str, Any]) -> None:
+        if self.simulation:
+            # A real analyzer that connected now would have its results filed as simulated, so in
+            # simulation mode no port is opened; the simulator feeds the pipeline instead.
+            return
         profile = find_profile(dev.get("profile", ""))
         if profile is None:
             log.error("device %s: unknown profile %s", dev.get("name"), dev.get("profile"))
@@ -422,7 +432,8 @@ class Engine:
 
     # ------------------------------------------------------------------ callbacks
     def _device(self, device_id: str) -> dict[str, Any] | None:
-        return next((d for d in self.config.get("devices", []) if d.get("id") == device_id), None)
+        found = next((d for d in self.config.get("devices", []) if d.get("id") == device_id), None)
+        return found or self._sim_devices.get(device_id)
 
     def _device_context(self, device_id: str) -> dict[str, Any]:
         dev = self._device(device_id) or {"id": device_id, "name": device_id}
@@ -437,6 +448,7 @@ class Engine:
             "protocol": profile.protocol if profile else "",
             "legacy_analyzer_type": (dev.get("options") or {}).get("legacy_analyzer_type", ""),
             "app_version": __version__,
+            **({"simulated": True} if self.simulation else {}),
         }
 
     def _destinations_for(self, device_id: str):
@@ -557,6 +569,30 @@ class Engine:
     async def flush_now(self, destination_id: str) -> int:
         w = self.workers.get(destination_id)
         return await w.drain() if w else 0
+
+    # ------------------------------------------------------------------ simulation
+    async def inject(self, msg: LabMessage, device: dict[str, Any] | None = None) -> None:
+        """Store a simulated message as if an instrument had sent it, and deliver it the normal way."""
+        if not self.simulation:
+            raise RuntimeError("simulated data can only be added in simulation mode")
+        if device is not None and self._device(msg.device_id) is None:
+            self._sim_devices[msg.device_id] = {k: v for k, v in device.items() if not k.startswith("_")}
+        await self._on_message(msg)
+
+    async def inject_images(self, items: list[tuple[bytes, Any]]) -> int:
+        """Queue simulated DICOM instances ([(part 10 bytes, dataset)]) for the imaging destinations."""
+        if not self.simulation:
+            raise RuntimeError("simulated images can only be added in simulation mode")
+        if self.imaging is None or not self.imaging.running:
+            raise RuntimeError("the imaging module is off: turn it on under Imaging settings first")
+        imaging = self.imaging
+
+        def keep() -> int:
+            for raw, ds in items:
+                imaging.receiver.keep(raw, ds, "LABSYNC-SIM", "simulation")
+            return len(items)
+
+        return await asyncio.get_running_loop().run_in_executor(None, keep)
 
     async def test_destination(self, dest: dict[str, Any]) -> str:
         sender = make_sender(self._sender_config(dest))

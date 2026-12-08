@@ -133,6 +133,31 @@ Details: [docs/PLUGINS.md](docs/PLUGINS.md).
 Use the sun / moon button at the bottom of the sidebar, or **Settings > Appearance**, to switch between light,
 dark and following the system.
 
+### Simulation mode
+
+To test sending to Serenity (or any destination) without real patients, turn on **Settings > General >
+Simulation mode** (or **⋯ > Simulation mode…**). You have to type `SIMULATE` to confirm, and LabSync restarts.
+
+While it is on:
+
+- an orange **SIMULATION** banner stays across the top of the window; the window title, the tray icon and
+  every page say so too;
+- LabSync uses its own copy of the settings, database, images, logs and exports in `<data folder>/simulation`
+  (a copy of the real settings is taken the first time), and its own credential-store entries
+  (`LabSync-Simulation`), so a test setup code never replaces the real device key;
+- **no analyzer port, serial port or DICOM port is opened**, so a real instrument's results can never be filed
+  as simulated. Instruments keep their results until normal mode is back, as when the computer is off;
+- **Make test data…** (on the banner) builds results for any of your instruments or any supported model, in
+  its own protocol (ASTM, HL7 or POCT1-A) through LabSync's real parser, or a CT / MRI / X-ray / ultrasound /
+  mammography study, and sends them through the normal delivery path. Sample, patient and accession numbers
+  start with `SIM-` unless you type the barcode of a test order;
+- everything sent is marked: header `X-LabSync-Simulation: true`, `"simulated": true` in the JSON payloads
+  (also inside `patient` in the 1.x format), the FHIR `HTEST` security label, HL7 processing ID `T`, and
+  `SIMULATION` in DICOM patient names and descriptions.
+
+Turning it off restarts LabSync with the real data. Simulated results stay in the simulation folder and are
+never sent again: the simulation database is stamped as such, and normal mode refuses to open it.
+
 ### Data folder
 
 | OS | Location |
@@ -152,6 +177,7 @@ labsync-cli profiles [--markdown]            list instrument profiles
 labsync-cli parse capture.bin --profile sysmex_xn_l [--options '{"checksum":"lenient"}']
                                              parse a byte capture offline and print JSON
 labsync-cli check-config                     validate the configuration
+labsync-cli simulation status|on|off [--yes] show or switch simulation mode (takes effect at next start)
 labsync-sim astm|hl7|poct1a --port 5000      simulate an analyzer (for demos and commissioning)
 labsync-sim astm --query S123                send a host query and print the reply
 labsync-sim replay capture.bin --port 5000   replay real analyzer bytes
