@@ -8,6 +8,7 @@ import tkinter.font as tkfont
 from collections.abc import Callable
 from datetime import datetime
 from tkinter import ttk
+from typing import Any
 
 from . import theme
 
@@ -351,15 +352,173 @@ class Form(ttk.Frame):
                 w.grid_remove()
 
 
+def work_area(widget: tk.Misc) -> tuple[int, int, int, int]:
+    """``(x, y, width, height)`` of the usable part of the screen ``widget`` is on: without the taskbar,
+    dock or menu bar. On Windows it is the monitor's own work area, in the same pixels Tk uses (LabSync is
+    DPI aware, so at 150 % both are physical pixels)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _MonitorInfo(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                            ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+            try:
+                cx = widget.winfo_rootx() + widget.winfo_width() // 2
+                cy = widget.winfo_rooty() + widget.winfo_height() // 2
+            except tk.TclError:
+                cx = cy = 0
+            user32 = ctypes.windll.user32
+            user32.MonitorFromPoint.restype = wintypes.HMONITOR
+            user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+            monitor = user32.MonitorFromPoint(wintypes.POINT(cx, cy), 2)  # MONITOR_DEFAULTTONEAREST
+            info = _MonitorInfo()
+            info.cbSize = ctypes.sizeof(_MonitorInfo)
+            if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                r = info.rcWork
+                if r.right > r.left and r.bottom > r.top:
+                    return r.left, r.top, r.right - r.left, r.bottom - r.top
+        except Exception:  # noqa: BLE001 - fall back to the whole screen less a margin
+            pass
+    sw, sh = widget.winfo_screenwidth(), widget.winfo_screenheight()
+    # Leave room for a taskbar / dock (bottom) and the macOS menu bar (top)
+    top = theme.px(28) if sys.platform == "darwin" else 0
+    return 0, top, sw, sh - top - theme.px(56)
+
+
+def title_bar_height() -> int:
+    """Height the window manager adds above a window (title bar and frame); Tk sizes only the inside."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            m = ctypes.windll.user32.GetSystemMetrics
+            h = m(4) + m(33) + m(92)  # SM_CYCAPTION + SM_CYSIZEFRAME + SM_CXPADDEDBORDER
+            if h > 0:
+                return h + m(33)  # and the frame along the bottom
+        except Exception:  # noqa: BLE001
+            pass
+    return theme.px(40)
+
+
+def max_window_size(window: tk.Misc, parent: tk.Misc | None = None) -> tuple[int, int]:
+    """The largest inside size a window can have and still fit whole on the screen."""
+    _, _, w, h = work_area(parent if parent is not None else window)
+    return max(theme.px(200), w - theme.px(16)), max(theme.px(200), h - title_bar_height())
+
+
 def center_on(window: tk.Toplevel, parent: tk.Misc) -> None:
+    """Place ``window`` over ``parent``, never taller or wider than the screen's usable area, so its
+    buttons are never under the taskbar or off screen. Content that doesn't fit scrolls (see ScrollArea)."""
     window.update_idletasks()
+    max_w, max_h = max_window_size(window, parent)
+    window.maxsize(max_w, max_h)
     w, h = window.winfo_reqwidth(), window.winfo_reqheight()
+    try:  # a size the window was given (viewers) counts over what its content asks for
+        size = window.wm_geometry().split("+")[0]
+        gw, gh = (int(n) for n in size.split("x"))
+        if gw > 1 and gh > 1:
+            w, h = gw, gh
+    except (tk.TclError, ValueError):
+        pass
+    w, h = min(w, max_w), min(h, max_h)
     try:
         px, py = parent.winfo_rootx(), parent.winfo_rooty()
         pw, ph = parent.winfo_width(), parent.winfo_height()
     except tk.TclError:
         px = py = 0
         pw, ph = window.winfo_screenwidth(), window.winfo_screenheight()
-    x = max(0, px + (pw - w) // 2)
-    y = max(0, py + (ph - h) // 3)
-    window.geometry(f"+{x}+{y}")
+    ax, ay, aw, ah = work_area(parent)
+    x = px + (pw - w) // 2
+    y = py + (ph - h) // 3
+    # Keep the whole window, title bar included, inside the usable area
+    x = max(ax, min(x, ax + aw - w))
+    y = max(ay, min(y, ay + ah - h - title_bar_height()))
+    window.geometry(f"+{x}+{y}")  # the size stays the content's, capped by maxsize
+
+
+class ScrollArea(ttk.Frame):
+    """A frame whose content (``.inner``) scrolls up and down when the window is too short for it.
+
+    It asks for the full height of its content, so a dialog is only as tall as it needs; when the
+    window is capped at the screen height (``center_on``) the area shrinks and a scrollbar appears."""
+
+    _SKIP = {"Text", "Treeview", "Listbox", "TCombobox", "Spinbox", "TSpinbox"}
+
+    def __init__(self, parent: tk.Misc, inner: Callable[..., tk.Misc] | None = None, **inner_kw):
+        super().__init__(parent)
+        self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0, background=theme.color("bg"))
+        self.bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self._on_scroll)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.bar.grid(row=0, column=1, sticky="ns")
+        self.bar.grid_remove()
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        self.inner = (inner or ttk.Frame)(self.canvas, **inner_kw)
+        self._item = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>", lambda e: self._fit(), add="+")
+        self.canvas.bind("<Configure>", lambda e: self._fit(), add="+")
+        self.bind("<Enter>", lambda e: self._wheel(True), add="+")
+        self.bind("<Leave>", lambda e: self._wheel(False), add="+")
+        self.bind("<Destroy>", lambda e: self._wheel(False) if e.widget is self else None, add="+")
+
+    def _fit(self) -> None:
+        rw, rh = self.inner.winfo_reqwidth(), self.inner.winfo_reqheight()
+        # Ask for the content's full size; the window decides how much of it is shown
+        if self.canvas.winfo_reqwidth() != rw or self.canvas.winfo_reqheight() != rh:
+            self.canvas.configure(width=rw, height=rh)
+        self.canvas.itemconfigure(self._item, width=max(rw, self.canvas.winfo_width()))
+        self.canvas.configure(scrollregion=(0, 0, max(rw, self.canvas.winfo_width()), rh))
+
+    def _on_scroll(self, first: str, last: str) -> None:
+        self.bar.set(first, last)
+        if float(first) <= 0.0 and float(last) >= 1.0:
+            self.bar.grid_remove()
+        else:
+            self.bar.grid()
+
+    def _wheel(self, on: bool) -> None:
+        try:
+            if on:
+                self.bind_all("<MouseWheel>", self._on_wheel)
+                self.bind_all("<Button-4>", self._on_wheel)
+                self.bind_all("<Button-5>", self._on_wheel)
+            else:
+                for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    self.unbind_all(seq)
+        except tk.TclError:
+            pass
+
+    def _on_wheel(self, event: tk.Event) -> None:
+        w = event.widget
+        if isinstance(w, str) or not hasattr(w, "winfo_class"):
+            return
+        try:
+            # A list, text box or drop-down under the pointer scrolls itself
+            if (w.winfo_class() in self._SKIP or (w.winfo_class() == "Canvas" and w is not self.canvas)
+                    or w.winfo_toplevel() is not self.winfo_toplevel()):
+                return
+        except tk.TclError:
+            return
+        if self.canvas.yview() == (0.0, 1.0):
+            return
+        if getattr(event, "num", None) == 4:
+            step = -1
+        elif getattr(event, "num", None) == 5:
+            step = 1
+        elif sys.platform == "darwin":
+            step = -event.delta
+        else:
+            step = -1 if event.delta > 0 else 1
+            step *= max(1, abs(event.delta) // 120)
+        self.canvas.yview_scroll(int(step) * 3 if sys.platform != "darwin" else int(step), "units")
+
+
+def scroll_tab(notebook: ttk.Notebook, text: str, inner: Callable[..., tk.Misc] = Form, **inner_kw) -> Any:
+    """Add a notebook tab whose content scrolls when the window is too short; returns the content frame."""
+    area = ScrollArea(notebook, inner, **inner_kw)
+    notebook.add(area, text=text)
+    return area.inner
