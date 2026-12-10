@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import socket
 import sqlite3
@@ -296,5 +297,10 @@ def test_correct_dialog_collects_only_what_changed(tmp_path):
                            "patient": {"family": "Owusu"}, "observations": {0: {"value": "5.5", "flags": ""}}}
         dlg._ok()
         assert saved == [changes] and dlg.result == changes
+        del dlg
     finally:
         root.destroy()
+        del root
+        # Collect the dialog's Tk variables here, on the main thread. Left to a later collection they can be
+        # finalised on another test's worker thread, which Tcl answers with a fatal error on Windows.
+        gc.collect()
