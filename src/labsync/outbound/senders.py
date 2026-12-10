@@ -177,7 +177,9 @@ class HttpSender(Sender):
         url = self.url_for(report, ctx)
         method = str(self.dest.get("method", "POST")).upper()
         for attempt in range(2):
-            extra = {"Content-Type": ctype, "Idempotency-Key": report.id, "X-LabSync-Report-Id": report.id}
+            extra = {"Content-Type": ctype, "Idempotency-Key": report.delivery_key, "X-LabSync-Report-Id": report.id}
+            if report.revision:
+                extra["X-LabSync-Revision"] = str(report.revision)
             if formats.simulated(ctx):
                 extra[formats.SIMULATION_HEADER] = "true"
             headers = await self._headers(session, extra)
@@ -320,7 +322,7 @@ class FileSender(Sender):
     async def send(self, report: Report, ctx: dict[str, Any]) -> tuple[int | None, str]:
         folder = Path(self.dest.get("folder", "")).expanduser()
         fmt = self.dest.get("format", "json")
-        stem = _unsafe.sub("_", f"{'SIMULATED_' if formats.simulated(ctx) else ''}{ctx.get('device_name', 'device')}_{report.specimen.id or 'nospecimen'}_{report.id[:8]}")
+        stem = _unsafe.sub("_", f"{'SIMULATED_' if formats.simulated(ctx) else ''}{ctx.get('device_name', 'device')}_{report.specimen.id or 'nospecimen'}_{report.id[:8]}{f'_r{report.revision}' if report.revision else ''}")
         if fmt == "hl7":
             content, ext = hl7.report_to_oru(report, device_name=ctx.get("device_name", ""),
                                              simulated=formats.simulated(ctx)), "hl7"

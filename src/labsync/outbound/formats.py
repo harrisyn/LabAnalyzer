@@ -86,6 +86,29 @@ def _clean(d: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in d.items() if v not in ("", None, [], {})}
 
 
+def correction_block(report: Report, naive_times: bool = False) -> dict[str, Any] | None:
+    """What a receiver needs to apply a correction made in LabSync, or None for an uncorrected result.
+
+    ``supersedes`` is the idempotency key the previous revision was sent with, so a receiver can find
+    the row it already stored (under the old specimen/patient) and retract or replace it."""
+    if not report.revision:
+        return None
+    c = report.correction or {}
+    prev = c.get("previous") or {}
+    when = c.get("corrected_at", "")
+    return _clean({
+        "revision": report.revision,
+        "corrected_at": local_naive_ts(when) if naive_times else aware_ts(when),
+        "corrected_by": c.get("corrected_by", ""),
+        "reason": c.get("reason", ""),
+        "supersedes": prev.get("delivery_key", ""),
+        "previous_sample_id": prev.get("specimen_id", ""),
+        "previous_patient_id": prev.get("patient_id", ""),
+        "previous_patient_name": prev.get("patient_name", ""),
+        "changes": c.get("changes") or [],
+    })
+
+
 def labsync_json(report: Report, ctx: dict[str, Any], include_attachments: bool = False) -> dict[str, Any]:
     p, s = report.patient, report.specimen
     out: dict[str, Any] = {
@@ -123,6 +146,10 @@ def labsync_json(report: Report, ctx: dict[str, Any], include_attachments: bool 
     }
     if simulated(ctx):
         out["simulated"] = True
+    correction = correction_block(report)
+    if correction:
+        out["revision"] = report.revision
+        out["correction"] = correction
     if report.is_qc and report.qc_info:
         out["qc"] = report.qc_info
     if include_attachments and report.attachments:
@@ -154,7 +181,10 @@ def legacy_json(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
         # Naive local time (the server column has no time zone). The time LabSync received the result,
         # not the time of this attempt: the server shows the newest row per sample by this value, so a
         # delayed retry of an earlier run must not overtake a rerun that was delivered first.
-        "timestamp": local_naive_ts(ctx.get("received_at")) or datetime.now().isoformat(),
+        # A correction carries the time it was made instead, so it is the newest row for its sample and
+        # its values win over the ones sent before it (the server takes the newest value per test).
+        "timestamp": (local_naive_ts((report.correction or {}).get("corrected_at")) if report.revision else "")
+        or local_naive_ts(ctx.get("received_at")) or datetime.now().isoformat(),
         "patient": {
             "db_id": ctx.get("report_db_id"),
             "patient_id": p.id or s.id,
@@ -173,6 +203,11 @@ def legacy_json(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
         # stored row still says so where the receiver drops fields it does not know.
         out["simulated"] = True
         out["patient"]["simulated"] = True
+    correction = correction_block(report, naive_times=True)
+    if correction:
+        # Inside patient as well: core-api-v2 stores that object as JSON and drops unknown top-level fields.
+        out["correction"] = correction
+        out["patient"]["correction"] = correction
     return out
 
 
@@ -240,8 +275,10 @@ def fhir_bundle(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
         entries.append({"fullUrl": ref, "resource": res, "request": {"method": "POST", "url": "Observation"}})
     dr: dict[str, Any] = {
         "resourceType": "DiagnosticReport",
-        "status": "final",
-        "identifier": [{"system": "urn:labsync:report", "value": report.id}],
+        "status": "corrected" if report.revision else "final",
+        # A correction is a new DiagnosticReport (its own identifier, so ifNoneExist doesn't swallow it)
+        # that names the one it replaces in a note.
+        "identifier": [{"system": "urn:labsync:report", "value": report.delivery_key}],
         "code": {"text": ", ".join(s.requested_tests) or ctx.get("device_name") or "Laboratory results"},
         "issued": aware_ts(ctx.get("received_at")),
         "result": obs_refs,
@@ -250,8 +287,12 @@ def fhir_bundle(report: Report, ctx: dict[str, Any]) -> dict[str, Any]:
         dr["subject"] = {"reference": patient_ref}
     if s.id:
         dr["specimen"] = [{"reference": specimen_ref}]
+    correction = correction_block(report)
+    if correction:
+        dr["conclusion"] = (f"Correction {report.revision} of report {correction.get('supersedes', report.id)}: "
+                            f"{correction.get('reason', '')}")
     entries.append({"resource": dr, "request": {"method": "POST", "url": "DiagnosticReport",
-                                                 "ifNoneExist": f"identifier=urn:labsync:report|{report.id}"}})
+                                                 "ifNoneExist": f"identifier=urn:labsync:report|{report.delivery_key}"}})
     if simulated(ctx):
         for entry in entries:
             entry["resource"].setdefault("meta", {}).setdefault("security", []).append(dict(TEST_DATA_TAG))

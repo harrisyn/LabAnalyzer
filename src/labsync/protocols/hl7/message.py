@@ -446,7 +446,8 @@ def report_to_oru(report: Report, *, device_name: str = "", sending_app: str = "
     test = s.requested_tests[0] if s.requested_tests else (report.observations[0].code if report.observations else "")
     segs.append("|".join(["OBR", "1", escape(s.id), escape(s.id), f"{escape(test)}^^L", s.priority,
                           "", s.collected_at.replace("-", "").replace(":", "").replace("T", "")[:14],
-                          "", "", "", "", "", "", "", s.type, "", "", "", "", "", "", "", "", "", "F"]))
+                          "", "", "", "", "", "", "", s.type, "", "", "", "", "", "", "", "", "",
+                          "C" if report.revision else "F"]))
     for i, o in enumerate(report.observations, start=1):
         vtype = "NM" if o.numeric_value is not None and not o.value.strip().startswith(("<", ">")) else "ST"
         obs_ts = o.observed_at.replace("-", "").replace(":", "").replace("T", "")[:14]

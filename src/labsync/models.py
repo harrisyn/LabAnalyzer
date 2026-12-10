@@ -129,10 +129,22 @@ class Report:
     attachments: list[Attachment] = field(default_factory=list)
     is_qc: bool = False
     qc_info: dict[str, Any] = field(default_factory=dict)
+    # 0 as received from the instrument; each correction made in LabSync adds 1.
+    revision: int = 0
+    # The latest correction: revision, corrected_at, corrected_by, reason, previous (ids before it), changes.
+    correction: dict[str, Any] = field(default_factory=dict)
 
     @property
     def abnormal_count(self) -> int:
         return sum(1 for o in self.observations if o.abnormal)
+
+    @property
+    def delivery_key(self) -> str:
+        """Idempotency key for receivers: the report id, with the revision once corrected.
+
+        Receivers drop a repeat of a key they have stored (core-api-v2's device gateway answers it with
+        the row it already has), so a correction sent under the original key would vanish silently."""
+        return self.id if not self.revision else f"{self.id}-r{self.revision}"
 
 
 @dataclass(slots=True)
