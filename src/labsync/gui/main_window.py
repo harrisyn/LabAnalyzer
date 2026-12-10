@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 from .. import __version__, paths, plugins, simulation, updater
-from ..config import ConfigManager, new_destination, new_device, validate
+from ..config import ConfigManager, delivery_notes, new_destination, new_device, validate
 from ..devices.catalog import find_profile
 from ..engine import Engine
 from ..logging_setup import log_feed
@@ -1013,11 +1013,16 @@ class MainWindow:
         replace_rows(self.t_msg, rows)
 
     # ================================================================== config changes
-    def _commit(self, new_cfg: dict[str, Any]) -> bool:
+    def _commit(self, new_cfg: dict[str, Any], added: list[str] | None = None) -> bool:
         problems = validate(new_cfg)
         if problems:
             messagebox.showerror("Configuration problem", "\n".join(problems), parent=self.root)
             return False
+        # Things that don't stop saving but would surprise someone later (results going nowhere, or twice)
+        seen = set(delivery_notes(self.cfg))
+        notes = [n for n in delivery_notes(new_cfg) if n not in seen]
+        if added:
+            notes.insert(0, "Added for you: " + ", ".join(added) + ".")
         try:
             self.mgr.save(new_cfg)
         except OSError as exc:
@@ -1029,6 +1034,8 @@ class MainWindow:
         self.refresh_devices()
         self._dirty.update(results=True, delivery=True)
         self.refresh_delivery()
+        if notes:
+            messagebox.showinfo("Where results go", "\n\n".join(notes), parent=self.root)
         return True
 
     def _selected(self, tree: ttk.Treeview) -> str | None:
@@ -1165,7 +1172,7 @@ class MainWindow:
         if dlg.result:
             old_theme = self.cfg.get("theme")
             old_size = self.cfg.get("list_text_size")
-            if self._commit(dlg.result):
+            if self._commit(dlg.result, dlg.added):
                 logging.getLogger("labsync").setLevel(self.cfg.get("log_level", "INFO"))
                 self.root.title(simview.title_for(self.cfg.get("app_name", "LabSync"), self.simulating))
                 self.l_instance.configure(text=self.cfg.get("instance_id", ""))
@@ -1570,6 +1577,8 @@ def run(mgr: ConfigManager, minimized: bool = False, instance=None) -> int:
     window = MainWindow(root, mgr, engine, db)
     for problem in validate(cfg):
         log.warning("configuration: %s", problem)
+    for note in delivery_notes(cfg):
+        log.warning("delivery: %s", note)
     if cfg.get("auto_start", True):
         engine.call(engine.start())
     if minimized or cfg.get("start_minimized", False):

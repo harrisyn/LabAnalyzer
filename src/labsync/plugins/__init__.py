@@ -110,6 +110,15 @@ class Plugin:
     def describe_destination(self, dest: dict[str, Any], settings: dict[str, Any]) -> str:
         return self.name
 
+    def reaches(self, url: str, settings: dict[str, Any]) -> bool:
+        """True when a plain web destination at ``url`` posts to this plugin's platform.
+
+        Used to warn when results would reach the platform twice (once through the
+        plugin's destination, once through a REST/FHIR destination). The default
+        compares host names with the plugin's ``url`` setting.
+        """
+        return bool(url) and _host(url) != "" and _host(url) == _host(settings.get("url") or "")
+
     # connection to the platform
     def make_link(self, settings: dict[str, Any]) -> Link | None:
         return None
@@ -118,6 +127,15 @@ class Plugin:
     def settings_panel(self, parent, settings: dict[str, Any]):
         """Return a ttk widget with ``collect() -> dict`` (the new settings); None for no options."""
         return None
+
+
+def _host(url: str) -> str:
+    from urllib.parse import urlsplit
+
+    try:
+        return (urlsplit(url.strip()).hostname or "").lower()
+    except ValueError:
+        return ""
 
 
 _cache: dict[str, Plugin] | None = None

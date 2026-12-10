@@ -77,8 +77,19 @@ plugin type whose plugin is turned off is reported by validation and not sent to
 1. In Serenity open **Devices**, register this computer and copy its setup code (`SRN1.…`, shown once; it carries
    the API address and the device key).
 2. In LabSync open **Settings > Integrations**, turn on **Serenity**, paste the setup code and save. A Serenity
-   destination for images is added for you; the sidebar shows the connection status.
-3. For analyzer results add a destination of type **Serenity** under **Delivery** (nothing to fill in).
+   destination for results (Delivery) and one for images (Imaging) are added for you; the sidebar shows the
+   connection status.
+3. If results already went to Serenity through a **REST endpoint** destination (a 1.x upgrade), the results
+   destination is not added, so nothing arrives twice. Add a **Serenity** destination under Delivery yourself and
+   turn the REST one off when you're ready to switch.
+
+The integration is only the connection; the Serenity destination is what sends results over it. The Serenity
+destination always sends the 1.x (legacy) JSON the gateway reads, so it has no payload format to choose. See
+"Sending to Serenity: integration or REST destination?" in the README.
+
+Every plugin with a lab destination type gets the same treatment: setting it up adds its destination, and LabSync
+warns (when saving, and in the log at start) when the plugin is set up but no destination sends to it, or when a
+REST/FHIR destination points at the same host as the plugin's own destination (`Plugin.reaches`).
 
 Everything uses the header `X-Device-Key`:
 

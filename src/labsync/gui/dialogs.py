@@ -17,6 +17,7 @@ from ..config import (
     AUTH_METHODS,
     DESTINATION_TYPES,
     IMAGING_DESTINATION_TYPES,
+    add_destinations_for_setup,
     default_imaging,
     new_destination,
     new_imaging_destination,
@@ -271,6 +272,13 @@ class DeviceDialog(_Dialog):
 # ---------------------------------------------------------------------------
 
 
+TYPE_HINTS = {
+    "http": "Any server that takes JSON over HTTPS: you enter its URL, key and format. To send to Serenity, use "
+            "the Serenity type instead once it is set up under Settings > Integrations (no URL or key to enter here).",
+    "fhir": "A FHIR R4 server: results are posted as a transaction Bundle.",
+}
+
+
 class DestinationDialog(_Dialog):
     def __init__(self, parent: tk.Misc, dest: dict[str, Any], devices: list[dict[str, Any]], is_new: bool,
                  tester: Callable[[dict[str, Any]], None], cfg: dict[str, Any] | None = None):
@@ -301,6 +309,8 @@ class DestinationDialog(_Dialog):
         f.add("Type", types)
         self.l_plugin = ttk.Label(f, style="Hint.TLabel", wraplength=420, justify="left")
         f.add("", self.l_plugin, key="plugin")
+        self.l_type = ttk.Label(f, style="Hint.TLabel", wraplength=420, justify="left")
+        f.add("", self.l_type, key="typehint")
         self.v_enabled = tk.BooleanVar(value=self.dest.get("enabled", True))
         f.add("", ttk.Checkbutton(f, text="Enabled", variable=self.v_enabled))
 
@@ -312,7 +322,7 @@ class DestinationDialog(_Dialog):
         self.v_format = tk.StringVar(value=self.dest.get("payload_format", "labsync"))
         f.add("Payload", ttk.Combobox(f, textvariable=self.v_format, values=["labsync", "legacy", "fhir"],
                                       state="readonly", width=12), key="format",
-              hint="labsync: documented JSON schema (recommended) · legacy: LabSync 1.x shape · fhir: FHIR Bundle")
+              hint="labsync: documented JSON schema (recommended for new receivers) · legacy: LabSync 1.x shape, for servers built for 1.x · fhir: FHIR Bundle")
         self.v_verify = tk.BooleanVar(value=self.dest.get("verify_tls", True))
         f.add("", ttk.Checkbutton(f, text="Verify TLS certificates", variable=self.v_verify), key="verify")
         self.v_ca = tk.StringVar(value=self.dest.get("ca_bundle", ""))
@@ -436,7 +446,11 @@ class DestinationDialog(_Dialog):
         self.f.show("plugin", owner is not None)
         if owner is not None:
             self.l_plugin.configure(text=f"Uses the {owner[0].name} connection set up under Settings > Integrations "
-                                         "(address and key); nothing else to fill in here.")
+                                         "(address, key and the format it reads); nothing else to fill in here. "
+                                         "Don't also add a REST endpoint to the same server, or results arrive twice.")
+        else:
+            self.l_type.configure(text=TYPE_HINTS.get(t, ""))
+        self.f.show("typehint", owner is None and bool(TYPE_HINTS.get(t)))
 
     def _auth_changed(self) -> None:
         m = self.v_auth.get()
@@ -550,6 +564,7 @@ class SettingsDialog(_Dialog):
         super().__init__(parent, "Settings")
         self.cfg = copy.deepcopy(cfg)
         self.simulation_requested = False
+        self.added: list[str] = []  # destinations added because an integration was just set up
         nb = ttk.Notebook(self.body)
         nb.pack(fill="both", expand=True)
         f = Form(nb, padding=PAD * 1.5)
@@ -604,9 +619,9 @@ class SettingsDialog(_Dialog):
         nb.add(f, text="Integrations")
         self.integrations = f
         ttk.Label(f, style="Hint.TLabel", wraplength=460, justify="left",
-                  text="LabSync works with any system through the destinations you add. Integrations add extras for a "
-                       "particular platform (pairing, status and settings managed there). Leave them off if you "
-                       "don't use that platform.").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, PAD))
+                  text="An integration is the connection to one platform (address, key, status). It sends nothing "
+                       "by itself: results go where Delivery says, and setting one up adds its destination there. "
+                       "For other systems, skip this and add a destination under Delivery.").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, PAD))
         f._row = 1
         self.plugin_vars: dict[str, tk.BooleanVar] = {}
         self.plugin_panels: dict[str, Any] = {}
@@ -684,14 +699,10 @@ class SettingsDialog(_Dialog):
                 settings = self.plugin_panels[pid].collect()
             settings["enabled"] = on
             all_plugins[pid] = settings
-            # Newly set up: send images there too, as people expect after pairing
+            # Newly set up: add its result and image destinations, as people expect after pairing
             if on and plugin and plugin.configured(settings) and not (before.get("enabled") and
                                                                       plugin.configured(before)):
-                img = c.setdefault("imaging", default_imaging())
-                dests = img.setdefault("destinations", [])
-                for dtype in plugin.imaging_destination_types:
-                    if not any(d.get("type") == dtype for d in dests):
-                        dests.append(new_imaging_destination(dtype))
+                self.added.extend(add_destinations_for_setup(c, pid))
             if on:
                 problems = plugin.validate(settings) if plugin else []
                 if problems:
