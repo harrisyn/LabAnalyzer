@@ -11,7 +11,7 @@ from typing import Any
 from .. import simulation
 from ..devices.catalog import PROFILES, find_profile
 from . import theme
-from .common import PAD, Form, center_on
+from .common import PAD, center_on, scroll_tab
 from .dialogs import _Dialog
 
 log = logging.getLogger("labsync.gui")
@@ -106,8 +106,7 @@ class SimulationDialog(_Dialog):
 
         nb = ttk.Notebook(self.body)
         nb.pack(fill="both", expand=True)
-        f = Form(nb, padding=PAD * 1.5)
-        nb.add(f, text="Lab results")
+        f = scroll_tab(nb, "Lab results", padding=PAD * 1.5)
         names = list(self.choices)
         self.v_dev = tk.StringVar(value=names[0] if names else "")
         f.add("Instrument", ttk.Combobox(f, textvariable=self.v_dev, values=names, state="readonly", width=56),
@@ -126,8 +125,7 @@ class SimulationDialog(_Dialog):
         ttk.Button(f, text="Send lab results", style="Accent.TButton", command=self._lab).grid(
             row=f._row, column=1, sticky="w", pady=(PAD, 0))
 
-        g = Form(nb, padding=PAD * 1.5)
-        nb.add(g, text="Imaging")
+        g = scroll_tab(nb, "Imaging", padding=PAD * 1.5)
         if not imaging_on:
             g.add("", ttk.Label(g, style="Hint.TLabel", wraplength=theme.px(460), justify="left",
                                 text="The imaging module is off. Turn it on, with Serenity (or another destination) "
@@ -150,7 +148,7 @@ class SimulationDialog(_Dialog):
             b.state(["disabled"])
 
         self.l_status = ttk.Label(self.body, text="", style="Hint.TLabel", wraplength=theme.px(560), justify="left")
-        self.l_status.pack(anchor="w", pady=(PAD, 0))
+        self.l_status.pack(side="bottom", anchor="w", pady=(PAD, 0), before=nb)  # stays in view
         # Not a form to save: only Close, and it stays open for several runs
         ttk.Button(self.buttons, text="Close", command=self.destroy).pack(side="right")
         self.configure(background=theme.color("bg"))

@@ -28,7 +28,7 @@ from ..devices.catalog import PROFILES, find_profile
 from ..protocols import PROTOCOL_LABELS
 from ..transport.runner import list_serial_ports
 from . import theme
-from .common import PAD, Form, center_on
+from .common import PAD, Form, ScrollArea, center_on, scroll_tab
 
 CORE_LAB_TYPES = {"http": "REST / JSON API", "fhir": "FHIR R4 server", "hl7_mllp": "LIS / HIS over HL7 (MLLP)",
                   "file": "Folder (JSON, HL7, CSV or FHIR files)"}
@@ -54,10 +54,12 @@ class _Dialog(tk.Toplevel):
         head = ttk.Frame(self, padding=(PAD * 2, PAD * 2, PAD * 2, 0))
         head.pack(fill="x")
         ttk.Label(head, text=title, style="DialogTitle.TLabel").pack(side="left")
+        # Buttons are packed before the body, at the bottom: when the window is capped at the screen
+        # height the body gives way (its tabs scroll) and Save / Cancel stay in view
+        self.buttons = ttk.Frame(self, padding=(PAD * 2, 0, PAD * 2, PAD * 2))
+        self.buttons.pack(side="bottom", fill="x")
         self.body = ttk.Frame(self, padding=(PAD * 2, PAD * 1.5, PAD * 2, PAD * 2))
         self.body.pack(fill="both", expand=True)
-        self.buttons = ttk.Frame(self, padding=(PAD * 2, 0, PAD * 2, PAD * 2))
-        self.buttons.pack(fill="x")
         self.bind("<Escape>", lambda e: self.destroy())
         self.bind("<Destroy>", lambda e: self.scrim.close() if e.widget is self else None, add="+")
 
@@ -99,8 +101,7 @@ class DeviceDialog(_Dialog):
         nb.pack(fill="both", expand=True)
 
         # -- General --
-        gen = Form(nb, padding=PAD)
-        nb.add(gen, text="General")
+        gen = scroll_tab(nb, "General", padding=PAD)
         self.v_name = tk.StringVar(value=self.device.get("name", ""))
         gen.add("Name", ttk.Entry(gen, textvariable=self.v_name, width=44))
         self._profiles = sorted(PROFILES, key=lambda p: (p.vendor != "Generic", p.vendor.lower(), p.model.lower()))
@@ -116,8 +117,7 @@ class DeviceDialog(_Dialog):
         gen.add("", ttk.Checkbutton(gen, text="Enabled (connect when LabSync starts)", variable=self.v_enabled))
 
         # -- Connection --
-        con = Form(nb, padding=PAD)
-        nb.add(con, text="Connection")
+        con = scroll_tab(nb, "Connection", padding=PAD)
         self.con = con
         self.v_ttype = tk.StringVar(value=t.get("type", "tcp_server"))
         rb = ttk.Frame(con)
@@ -149,8 +149,7 @@ class DeviceDialog(_Dialog):
                                              state="readonly", width=10), key="flow")
 
         # -- Advanced --
-        adv = Form(nb, padding=PAD)
-        nb.add(adv, text="Advanced")
+        adv = scroll_tab(nb, "Advanced", padding=PAD)
         self.v_protocol = tk.StringVar(value=opts.get("protocol", "") or "profile default")
         adv.add("Protocol", ttk.Combobox(adv, textvariable=self.v_protocol,
                                          values=["profile default", *PROTOCOL_LABELS.keys()], state="readonly"),
@@ -297,9 +296,8 @@ class DestinationDialog(_Dialog):
         nb = ttk.Notebook(self.body)
         nb.pack(fill="both", expand=True)
 
-        f = Form(nb, padding=PAD)
+        f = scroll_tab(nb, "Destination", padding=PAD)
         self.f = f
-        nb.add(f, text="Destination")
         self.v_name = tk.StringVar(value=self.dest.get("name", ""))
         f.add("Name", ttk.Entry(f, textvariable=self.v_name, width=48))
         self.v_type_label = tk.StringVar(value=self.types[self.dest.get("type", "http")])
@@ -361,9 +359,8 @@ class DestinationDialog(_Dialog):
                                           state="readonly", width=8), key="ffmt")
 
         # -- Authentication --
-        a = Form(nb, padding=PAD)
+        a = scroll_tab(nb, "Authentication", padding=PAD)
         self.a = a
-        nb.add(a, text="Authentication")
         auth = self.dest.get("auth") or {"method": "none"}
         self.v_auth = tk.StringVar(value=auth.get("method", "none"))
         am = ttk.Combobox(a, textvariable=self.v_auth, values=list(AUTH_METHODS), state="readonly", width=12)
@@ -391,9 +388,8 @@ class DestinationDialog(_Dialog):
                   style="Hint.TLabel").grid(row=99, column=0, columnspan=2, sticky="w", pady=(PAD, 0))
 
         # -- Schedule & filters --
-        s = Form(nb, padding=PAD)
+        s = scroll_tab(nb, "Schedule & filters", padding=PAD)
         self.s = s
-        nb.add(s, text="Schedule & filters")
         sched = self.dest.get("schedule") or {"mode": "realtime"}
         self.v_mode = tk.StringVar(value=sched.get("mode", "realtime"))
         modes = ttk.Frame(s)
@@ -567,8 +563,7 @@ class SettingsDialog(_Dialog):
         self.added: list[str] = []  # destinations added because an integration was just set up
         nb = ttk.Notebook(self.body)
         nb.pack(fill="both", expand=True)
-        f = Form(nb, padding=PAD * 1.5)
-        nb.add(f, text="General")
+        f = scroll_tab(nb, "General", padding=PAD * 1.5)
         self.v_app = tk.StringVar(value=cfg.get("app_name", "LabSync"))
         f.add("Window title", ttk.Entry(f, textvariable=self.v_app, width=40))
         self.v_inst = tk.StringVar(value=cfg.get("instance_id", ""))
@@ -598,8 +593,7 @@ class SettingsDialog(_Dialog):
                     "Test sending to Serenity with made-up results and images. Uses separate settings and data, "
                     "stops receiving analyzers while on, and asks you to confirm. LabSync restarts to switch."))
 
-        f = Form(nb, padding=PAD * 1.5)
-        nb.add(f, text="Appearance")
+        f = scroll_tab(nb, "Appearance", padding=PAD * 1.5)
         f.section("Theme")
         self.v_theme = tk.StringVar(value=cfg.get("theme", "system"))
         modes = ttk.Frame(f)
@@ -615,8 +609,7 @@ class SettingsDialog(_Dialog):
                    "your screen's scaling; make them larger here if they are still hard to read.")
 
         # Integrations: each plugin can be turned on; its own options show only when it is on
-        f = Form(nb, padding=PAD * 1.5)
-        nb.add(f, text="Integrations")
+        f = scroll_tab(nb, "Integrations", padding=PAD * 1.5)
         self.integrations = f
         ttk.Label(f, style="Hint.TLabel", wraplength=460, justify="left",
                   text="An integration is the connection to one platform (address, key, status). It sends nothing "
@@ -644,8 +637,7 @@ class SettingsDialog(_Dialog):
                 self.plugin_panels[pid] = panel
             self._plugin_toggled(pid)
 
-        f = Form(nb, padding=PAD * 1.5)
-        nb.add(f, text="Order queries")
+        f = scroll_tab(nb, "Order queries", padding=PAD * 1.5)
         f.section("Instrument asks the host for a worklist")
         orders = cfg.get("orders") or {}
         self.v_oprov = tk.StringVar(value=orders.get("provider", "none"))
@@ -745,8 +737,7 @@ class ImagingDialog(_Dialog):
         self.dests: list[dict[str, Any]] = copy.deepcopy(img.get("destinations") or [])
         nb = ttk.Notebook(self.body)
         nb.pack(fill="both", expand=True)
-        f = Form(nb, padding=PAD * 1.5)
-        nb.add(f, text="DICOM node")
+        f = scroll_tab(nb, "DICOM node", padding=PAD * 1.5)
         self.v_on = tk.BooleanVar(value=bool(img.get("enabled")))
         f.add("", ttk.Checkbutton(f, text="Receive images from imaging devices (CT, MRI, X-ray, ultrasound)",
                                   variable=self.v_on))
@@ -762,8 +753,7 @@ class ImagingDialog(_Dialog):
         f.add("Listen on", ttk.Entry(f, textvariable=self.v_bind, width=18),
               hint="0.0.0.0 for every network card, or this computer's LAN address only.")
 
-        f = Form(nb, padding=PAD * 1.5)
-        nb.add(f, text="Devices")
+        f = scroll_tab(nb, "Devices", padding=PAD * 1.5)
         f.section("Who may send")
         self.v_any = tk.BooleanVar(value=bool(img.get("accept_unknown_nodes")))
         f.add("", ttk.Checkbutton(f, text="Accept any device (not recommended)", variable=self.v_any))
@@ -776,8 +766,7 @@ class ImagingDialog(_Dialog):
             hint += " Devices managed by a turned-on integration are added automatically."
         f.add("Allowed devices", self.t_nodes, hint=hint)
 
-        f = ttk.Frame(nb, padding=PAD * 1.5)
-        nb.add(f, text="Where images go")
+        f = scroll_tab(nb, "Where images go", ttk.Frame, padding=PAD * 1.5)
         ttk.Label(f, style="Hint.TLabel", wraplength=520, justify="left",
                   text="Every image is kept on this computer until each destination has it. Add a PACS or any DICOM "
                        "node (for example a cloud PACS communicator), or a DICOMweb server.").pack(anchor="w")
@@ -795,8 +784,7 @@ class ImagingDialog(_Dialog):
         ttk.Button(bar, text="Remove", command=self._remove_dest).pack(side="left")
         self._fill_dests()
 
-        f = Form(nb, padding=PAD * 1.5)
-        nb.add(f, text="Disk")
+        f = scroll_tab(nb, "Disk", padding=PAD * 1.5)
         self.v_keep = tk.StringVar(value=str(img.get("retention_days", 7)))
         f.add("Keep delivered images (days)", ttk.Entry(f, textvariable=self.v_keep, width=8),
               hint="Images not yet delivered everywhere are never deleted.")
@@ -892,9 +880,9 @@ class ImagingDestinationDialog(_Dialog):
         if self.dest.get("type") not in self.types:
             self.types[self.dest.get("type", "dicom")] = imaging_destination_label(cfg, self.dest.get("type", "dicom"))
         self.labels = {v: k for k, v in self.types.items()}
-        f = Form(self.body)
-        f.pack(fill="both", expand=True)
-        self.f = f
+        area = ScrollArea(self.body, Form)
+        area.pack(fill="both", expand=True)
+        f = self.f = area.inner
         self.v_type = tk.StringVar(value=self.types[self.dest.get("type", "dicom")])
         cb = ttk.Combobox(f, textvariable=self.v_type, values=list(self.types.values()), state="readonly", width=34)
         cb.bind("<<ComboboxSelected>>", lambda e: self._type_changed())
