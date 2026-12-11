@@ -122,8 +122,30 @@ Open **Imaging**, **Imaging settings…**, tick **Receive images**, add where im
 ### Integrations
 
 Platform-specific extras live in plugins and are off by default. To use the bundled Serenity plugin, open
-**Settings > Integrations**, turn on **Serenity** and paste the setup code from Serenity's Devices screen. It then
-offers a Serenity destination for results and for images, and shows its connection status in the sidebar.
+**Settings > Integrations**, turn on **Serenity** and paste the setup code from Serenity's Devices screen. Saving
+adds a **Serenity** destination for results (Delivery) and one for images (Imaging), and the sidebar shows the
+connection status.
+
+#### Sending to Serenity: integration or REST destination?
+
+The two settings do different jobs. **Settings > Integrations > Serenity** is the *connection*: the address and
+this computer's device key (both from the setup code), a status check-in every minute, and the imaging devices
+Serenity allows. A **destination** under Delivery is *where results go*. The integration on its own sends nothing;
+the **Serenity** destination it adds is what sends results, using that connection.
+
+| | Serenity integration + **Serenity** destination | **REST endpoint** destination pointed at Serenity |
+|---|---|---|
+| Use it when | Normal setup for any site on Serenity | Only for a server that can't issue a setup code, or a 1.x setup carried over by the upgrade |
+| What you enter | The setup code, once | URL, API key or login, and the payload format |
+| Server endpoint | `POST /device-gateway/lab-results` with `X-Device-Key` | Whatever URL you enter (1.x: `/emr/lab-analyzer-results`) |
+| Format | Fixed: the 1.x (legacy) JSON the gateway reads; nothing to choose | Your choice: `labsync`, `legacy` or `fhir` |
+| Repeats | Dropped by the server (`Idempotency-Key`) | No repeat check: a retry after a lost answer is stored again |
+| Images, status, allowed imaging devices | Yes | No |
+
+Use one or the other for the same instruments, not both: with both turned on, every result is stored in Serenity
+twice. LabSync warns when it sees this (a REST or FHIR destination with the same host as the paired address), and
+it doesn't add a Serenity results destination when pairing if a REST destination already sends there. To move
+from the 1.x REST destination to pairing, pair, add the Serenity destination, then turn the REST one off.
 To fill in Lab Tests in ERPNext Healthcare, turn on **ERPNext Healthcare** there, enter the site address and an
 API key and secret, then add an **ERPNext Healthcare** destination.
 Details: [docs/PLUGINS.md](docs/PLUGINS.md).

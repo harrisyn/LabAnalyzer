@@ -21,7 +21,8 @@ IMAGING_TYPE = "serenity"
 class SerenityPlugin(Plugin):
     id = "serenity"
     name = NAME
-    summary = "Pair with a Serenity organisation: results and images go to Serenity with this computer's device key."
+    summary = ("The way to send to Serenity: pair once with a setup code, and results and images go to Serenity "
+               "with this computer's device key. Pairing adds the Serenity destinations under Delivery and Imaging.")
     lab_destination_types = {LAB_TYPE: NAME}
     imaging_destination_types = {IMAGING_TYPE: NAME}
     secret_fields = ("device_key",)

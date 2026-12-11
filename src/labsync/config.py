@@ -387,6 +387,69 @@ def validate(cfg: dict[str, Any]) -> list[str]:
     return problems
 
 
+def _same_instruments(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """True when two destinations both take results from at least one instrument (no list = every instrument)."""
+    da, db = set(a.get("devices") or []), set(b.get("devices") or [])
+    return not da or not db or bool(da & db)
+
+
+def delivery_notes(cfg: dict[str, Any]) -> list[str]:
+    """Warnings about where results go that don't stop saving.
+
+    - an integration is set up (paired) but no destination sends results to it;
+    - results reach an integration's platform twice: through the integration's own
+      destination and through a REST/FHIR destination pointed at the same server.
+    """
+    notes: list[str] = []
+    dests = [d for d in cfg.get("destinations") or [] if d.get("enabled", True)]
+    for plugin, settings in plugins.enabled(cfg):
+        if not plugin.lab_destination_types or not plugin.configured(settings):
+            continue
+        own = [d for d in dests if d.get("type") in plugin.lab_destination_types]
+        web = [d for d in dests if d.get("type") in ("http", "fhir") and plugin.reaches(str(d.get("url", "")), settings)]
+        if not own and not web:
+            notes.append(f"{plugin.name} is set up under Settings > Integrations, but no results go to it yet. "
+                         f"Add a destination of type {plugin.name} under Delivery.")
+        for o in own:
+            for w in web:
+                if _same_instruments(o, w):
+                    notes.append(f"Results will reach {plugin.name} twice: through the {o.get('name')!r} destination "
+                                 f"and through {w.get('name')!r}, which points at the same server. Turn one of them "
+                                 f"off; the {plugin.name} destination is the usual choice.")
+    return notes
+
+
+def add_destinations_for_setup(cfg: dict[str, Any], plugin_id: str) -> list[str]:
+    """An integration was just set up: add its result and image destinations, as people expect after pairing.
+
+    A results destination is not added when an enabled REST/FHIR destination already sends to the same server
+    (results would arrive twice). Returns the names of what was added.
+    """
+    plugin = plugins.get(plugin_id)
+    if plugin is None:
+        return []
+    settings = plugins.settings_for(cfg, plugin_id)
+    added: list[str] = []
+    dests = cfg.setdefault("destinations", [])
+    already = any(d.get("type") in plugin.lab_destination_types or
+                  (d.get("enabled", True) and d.get("type") in ("http", "fhir") and
+                   plugin.reaches(str(d.get("url", "")), settings))
+                  for d in dests)
+    if not already:
+        for dtype in plugin.lab_destination_types:
+            dests.append(new_destination(dtype))
+            added.append(f"{dests[-1]['name']} (results)")
+            break
+    if plugin.imaging_destination_types:
+        img = cfg.setdefault("imaging", default_imaging())
+        idests = img.setdefault("destinations", [])
+        for dtype in plugin.imaging_destination_types:
+            if not any(d.get("type") == dtype for d in idests):
+                idests.append(new_imaging_destination(dtype))
+                added.append(f"{idests[-1].get('name', plugin.name)} (images)")
+    return added
+
+
 def _validate_imaging(cfg: dict[str, Any], listen: dict[tuple[str, int], str]) -> list[str]:
     img = cfg.get("imaging") or {}
     if not img.get("enabled"):
