@@ -566,6 +566,21 @@ class Engine:
             w.wake()
         return n
 
+    async def correct_report(self, report_db_id: int, **changes: Any) -> dict[str, Any]:
+        """Save a correction (see ``Database.correct_report``) and send it to every destination that had it."""
+        result = self.db.correct_report(report_db_id, **changes)
+        log.info("result %s corrected (revision %d) by %s: %s", report_db_id, result["revision"],
+                 changes.get("corrected_by", ""), "; ".join(f"{c['field']} {c['old']!r} -> {c['new']!r}"
+                                                             for c in result["changes"]))
+        await self.wake_destinations(result["queued"])
+        return result
+
+    async def wake_destinations(self, destination_ids: list[str]) -> None:
+        for did in destination_ids:
+            w = self.workers.get(did)
+            if w:
+                w.wake()
+
     async def flush_now(self, destination_id: str) -> int:
         w = self.workers.get(destination_id)
         return await w.drain() if w else 0

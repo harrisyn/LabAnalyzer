@@ -155,7 +155,7 @@ class DestinationWorker:
             self._halt_batch = exc.halt
             attempts = int(row["attempts"]) + 1
             if not exc.retryable or (self.max_attempts and attempts >= self.max_attempts):
-                self.db.mark_failed(row["outbox_id"], str(exc), exc.status)
+                self.db.mark_failed(row["outbox_id"], str(exc), exc.status, revision=report.revision)
                 log.error("delivery of %s to %s failed permanently: %s", report.specimen.id or report.id, self.name, exc)
             else:
                 delay = backoff(attempts)
@@ -172,15 +172,16 @@ class DestinationWorker:
             log.exception("unexpected error delivering to %s", self.name)
             attempts = int(row["attempts"]) + 1
             if self.max_attempts and attempts >= self.max_attempts:
-                self.db.mark_failed(row["outbox_id"], self.last_error)
+                self.db.mark_failed(row["outbox_id"], self.last_error, revision=report.revision)
             else:
                 self.db.mark_retry(row["outbox_id"], self.last_error, backoff(attempts))
             self.on_update(self.id)
             return False
-        self.db.mark_sent(row["outbox_id"], status, note)
+        self.db.mark_sent(row["outbox_id"], status, note, revision=report.revision)
         self.last_error = ""
         self.error_since = 0.0
         self.last_success_at = datetime.now(UTC).isoformat(timespec="seconds")
-        log.info("delivered %s to %s", report.specimen.id or report.id, self.name)
+        log.info("delivered %s%s to %s", report.specimen.id or report.id,
+                 f" (correction {report.revision})" if report.revision else "", self.name)
         self.on_update(self.id)
         return True

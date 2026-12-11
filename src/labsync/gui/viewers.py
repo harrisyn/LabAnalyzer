@@ -76,7 +76,8 @@ class RawMessageWindow(tk.Toplevel):
 
 class ReportWindow(tk.Toplevel):
     def __init__(self, parent: tk.Misc, report: Report, meta: dict[str, Any], raw: bytes,
-                 delivery: list[Any], destinations: dict[str, str], on_resend: Callable[[str], None]):
+                 delivery: list[Any], destinations: dict[str, str], on_resend: Callable[[str], None],
+                 corrections: list[Any] | None = None, on_correct: Callable[[], None] | None = None):
         super().__init__(parent)
         self.title(f"Specimen {report.specimen.id or '—'}")
         self.geometry("980x640")
@@ -90,9 +91,24 @@ class ReportWindow(tk.Toplevel):
             ("Birth date", p.birth_date or "—"), ("Sex", p.sex or "—"), ("Instrument", meta.get("device", "")),
             ("Received", local_ts(meta.get("received_at"))), ("Type", "QC" if report.is_qc else "Patient"),
         ]
+
         for i, (k, v) in enumerate(facts):
             ttk.Label(top, text=k, style="Hint.TLabel").grid(row=i // 4 * 2, column=i % 4, sticky="w", padx=(0, 24))
             ttk.Label(top, text=v, style="Value.TLabel").grid(row=i // 4 * 2 + 1, column=i % 4, sticky="w", padx=(0, 24))
+        if report.revision:
+            c = report.correction or {}
+            ttk.Label(top, text=f"Corrected in LabSync{f' ({report.revision} times)' if report.revision > 1 else ''}: "
+                                f"{local_ts(c.get('corrected_at'))} by {c.get('corrected_by', '?')}, "
+                                f"{c.get('reason', '')}. History on the Corrections tab.",
+                      style="Hint.TLabel").grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        if on_correct is not None:
+            def correct() -> None:
+                self.destroy()
+                on_correct()
+
+            ttk.Button(top, text="Correct…", command=correct).grid(row=0, column=4, rowspan=2, sticky="ne")
+            top.columnconfigure(4, weight=1)
 
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=PAD, pady=(0, PAD))
@@ -153,6 +169,16 @@ class ReportWindow(tk.Toplevel):
                         return
 
             ttk.Button(bar, text="Send again", command=resend).pack(side="left", padx=PAD)
+
+        if corrections:
+            from .correction import history_lines
+
+            hf = ttk.Frame(nb, padding=4)
+            nb.add(hf, text=f"Corrections ({len(corrections)})")
+            htree = make_tree(hf, [("rev", "#", 40), ("when", "When", 150), ("who", "By", 120),
+                                   ("why", "Reason", 220, 100), ("what", "Changed", 420, 400)], height=6)
+            for i, values in enumerate(history_lines(corrections)):
+                htree.insert("", "end", iid=str(i), values=values)
 
         rawf = ttk.Frame(nb, padding=4)
         nb.add(rawf, text="Raw message")

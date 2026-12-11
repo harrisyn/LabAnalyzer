@@ -34,6 +34,7 @@ from ..transport.runner import DeviceStatus
 from . import simulation as simview
 from . import theme
 from .common import PAD, bind_context_menu, copy_text, local_ts, make_tree, one_line, replace_rows
+from .correction import CorrectReportDialog
 from .device_grid import DeviceGrid
 from .dialogs import DestinationDialog, DeviceDialog, ImagingDialog, SettingsDialog
 from .tray import Tray
@@ -61,6 +62,14 @@ THEME_CYCLE = {"system": "light", "light": "dark", "dark": "system"}
 def apply_theme(root: tk.Tk, mode: str) -> None:
     """Kept for callers of the old helper; see ``theme.apply``."""
     theme.apply(root, mode)
+
+
+def _kind(row: Any) -> str:
+    """Type column of Results: QC and/or corrected in LabSync."""
+    parts = ["QC"] if row["is_qc"] else []
+    if row["revision"]:
+        parts.append("Corrected" if row["revision"] == 1 else f"Corrected ×{row['revision']}")
+    return ", ".join(parts)
 
 
 class MainWindow:
@@ -384,7 +393,8 @@ class MainWindow:
 
     def _build_results(self) -> None:
         actions, card = self._page("Results", PAGES[2][2])
-        self._actions(actions, [("Open", self.open_report), ("Export CSV…", self.export_results)])
+        self._actions(actions, [("Open", self.open_report), ("Correct…", self.correct_report),
+                                ("Export CSV…", self.export_results)])
         bar = ttk.Frame(card, style="Inner.TFrame")
         bar.pack(fill="x", pady=(0, PAD), padx=4)
         self.v_search = tk.StringVar()
@@ -411,7 +421,7 @@ class MainWindow:
         self.t_res = make_tree(holder, [
             ("time", "Received", 150, 0), ("device", "Instrument", 190, 60), ("specimen", "Specimen", 120),
             ("pid", "Patient ID", 110), ("pname", "Patient", 180, 80), ("tests", "Tests", 60), ("abn", "Abnormal", 70),
-            ("kind", "Type", 60), ("delivery", "Delivery", 100), ("problem", "Delivery problem", 260, 700)])
+            ("kind", "Type", 80), ("delivery", "Delivery", 100), ("problem", "Delivery problem", 260, 700)])
         self.t_res.bind("<Double-1>", lambda e: self.open_report())
         self.t_res.bind("<Return>", lambda e: self.open_report())
         bind_context_menu(self.t_res, self._results_menu)
@@ -891,7 +901,7 @@ class MainWindow:
             problem = one_line(r["delivery_error"]) if delivery != "sent" else ""
             rows.append((str(r["id"]), (local_ts(r["received_at"]), self._device_name(r["device_id"]), r["specimen_id"] or "",
                                         r["patient_id"] or "", r["patient_name"] or "", r["observation_count"],
-                                        r["abnormal_count"] or "", "QC" if r["is_qc"] else "", delivery, problem), tags))
+                                        r["abnormal_count"] or "", _kind(r), delivery, problem), tags))
         replace_rows(self.t_res, rows)
 
     def refresh_delivery(self) -> None:
@@ -1198,9 +1208,42 @@ class MainWindow:
 
         win = ReportWindow(self.root, report, {"device": self._device_name(row["device_id"]),
                                                "received_at": row["received_at"]},
-                           raw, self.db.report_delivery(int(rid)), dests, resend)
+                           raw, self.db.report_delivery(int(rid)), dests, resend,
+                           corrections=self.db.report_corrections(int(rid)),
+                           on_correct=lambda: self.correct_report(int(rid)))
         if self.simulating:
             win.title(f"SIMULATED (test data) · {win.title()}")
+
+    def correct_report(self, report_id: int | None = None) -> None:
+        """Fix the patient, specimen or a value of a result that was entered wrongly on the instrument."""
+        rid = report_id if report_id is not None else (int(self._selected(self.t_res) or 0) or None)
+        if rid is None:
+            return
+        report = self.db.load_report(rid)
+        if report is None:
+            return
+        row = self.db.query("SELECT device_id, received_at FROM reports WHERE id=?", (rid,))[0]
+        names = {d["id"]: d.get("name", d["id"]) for d in self.cfg.get("destinations", [])}
+        delivered = [names.get(d["destination_id"], d["destination_id"]) for d in self.db.report_delivery(rid)
+                     if d["status"] == "sent"]
+
+        def save(changes: dict[str, Any]) -> dict[str, Any]:
+            result = self.db.correct_report(rid, **changes)
+            logging.getLogger("labsync.engine").info(
+                "result %s corrected (revision %d) by %s: %s", rid, result["revision"], changes["corrected_by"],
+                "; ".join(f"{c['field']} {c['old']!r} -> {c['new']!r}" for c in result["changes"]))
+            self.engine.call(self.engine.wake_destinations(result["queued"]))
+            return result
+
+        dlg = CorrectReportDialog(self.root, report, {"device": self._device_name(row["device_id"]),
+                                                      "received_at": row["received_at"]},
+                                  delivered, save, corrected_by=getattr(self, "_corrected_by", ""),
+                                  simulating=self.simulating)
+        self.root.wait_window(dlg)
+        if dlg.result:
+            self._corrected_by = dlg.result["corrected_by"]
+            self._dirty["results"] = self._dirty["delivery"] = True
+            self._refresh_current()
 
     def _show_failure(self) -> None:
         """Full error text of the selected failed delivery, under the list."""
@@ -1230,6 +1273,8 @@ class MainWindow:
         menu.add_command(label="Open", command=self.open_report, state="disabled" if many else "normal")
         menu.add_command(label="View raw message", command=lambda: self.open_report_message(report_ids[0]),
                          state="disabled" if many else "normal")
+        menu.add_command(label="Correct patient, specimen or value…",
+                         command=lambda: self.correct_report(report_ids[0]), state="disabled" if many else "normal")
         menu.add_separator()
         failed = self.db.failed_outbox_ids(report_ids)
         menu.add_command(label=f"Retry failed delivery ({len(failed)})" if many and failed else "Retry failed delivery",
