@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
-from .. import __version__, paths, plugins, simulation, updater
+from .. import __version__, paths, plugins, simulation, sync_status, updater
 from ..config import ConfigManager, delivery_notes, new_destination, new_device, validate
 from ..devices.catalog import find_profile
 from ..engine import Engine
@@ -38,7 +38,7 @@ from .correction import CorrectReportDialog
 from .device_grid import DeviceGrid
 from .dialogs import DestinationDialog, DeviceDialog, ImagingDialog, SettingsDialog
 from .tray import Tray
-from .viewers import RawMessageWindow, ReportWindow
+from .viewers import ImagingStudyWindow, RawMessageWindow, ReportWindow
 
 log = logging.getLogger("labsync.gui")
 
@@ -50,7 +50,7 @@ STATE_LABELS = {
 PAGES = (
     ("Instruments", "instruments", "Analyzers connected to this computer"),
     ("Imaging", "imaging", "Images received from CT, MRI, X-ray and ultrasound devices"),
-    ("Results", "results", "Every result received, and where it went"),
+    ("Results", "results", "Every lab result and imaging study received, and whether it synced"),
     ("Delivery", "delivery", "Where results are sent"),
     ("Messages", "messages", "Every transmission, exactly as it was on the wire"),
     ("Log", "log", "What LabSync is doing right now"),
@@ -64,9 +64,15 @@ def apply_theme(root: tk.Tk, mode: str) -> None:
     theme.apply(root, mode)
 
 
+IMG_PREFIX = "img:"  # Results row id of an imaging study (lab results use their number)
+SHOW_CHOICES = ("Lab and imaging", "Lab results", "Imaging")
+STATUS_CHOICES = {"Any status": None, "Needs attention": sync_status.NEEDS_ATTENTION,
+                  "Not synced yet": sync_status.NOT_SYNCED, "Synced": (sync_status.SYNCED,)}
+
+
 def _kind(row: Any) -> str:
-    """Type column of Results: QC and/or corrected in LabSync."""
-    parts = ["QC"] if row["is_qc"] else []
+    """Type column of Results: lab (patient or QC), corrected in LabSync."""
+    parts = ["Lab QC"] if row["is_qc"] else ["Lab"]
     if row["revision"]:
         parts.append("Corrected" if row["revision"] == 1 else f"Corrected ×{row['revision']}")
     return ", ".join(parts)
@@ -84,6 +90,7 @@ class MainWindow:
         self._dirty = {"results": True, "delivery": True, "messages": True, "imaging": True, "devices": True}
         self._shown = True  # False while minimised or hidden in the tray: nothing is redrawn then
         self._last_imaging = 0.0
+        self._last_results = 0.0
         self._last_devices = 0.0
         self._links_sig: object = None
         self._engine_sig: object = None
@@ -286,6 +293,11 @@ class MainWindow:
             tree.tag_configure("warn", foreground=c("warn"))
             tree.tag_configure("disabled", foreground=c("faint"))
             tree.tag_configure("qc", foreground=c("muted"))
+            # sync status (sync_status.TAGS): calm when synced, red only when it failed
+            tree.tag_configure("synced", foreground=c("ok"))
+            tree.tag_configure("sending", foreground=c("text"))
+            tree.tag_configure("attention", foreground=c("warn"))
+            tree.tag_configure("unrouted", foreground=c("muted"))
         self.t_log.configure(background=c("surface"), foreground=c("text"), insertbackground=c("text"),
                              selectbackground=c("accent_soft"), font=theme.FONTS.get("mono", ("TkFixedFont", 9)))
         self.t_log.tag_configure("WARNING", foreground=c("warn"))
@@ -387,14 +399,18 @@ class MainWindow:
         self.l_img_queue.pack(anchor="w", pady=(6, 0))
         holder = self._holder(card)
         self.t_img = make_tree(holder, [
-            ("time", "Received", 160), ("patient", "Patient", 180), ("accession", "Accession", 110),
-            ("modality", "Modality", 70), ("desc", "Study", 180), ("from", "From", 110), ("images", "Images", 60),
+            ("status", "Sync status", 150, 0), ("time", "Received", 160), ("patient", "Patient", 180),
+            ("pid", "Patient ID", 110), ("accession", "Accession", 110), ("modality", "Modality", 70),
+            ("desc", "Study", 180), ("sdate", "Study date", 130), ("from", "From", 110), ("images", "Images", 60),
             ("delivery", "Delivery", 260), ("problem", "Problem", 320, 900)])
+        self.t_img.bind("<Double-1>", lambda e: self.open_imaging_study())
+        self.t_img.bind("<Return>", lambda e: self.open_imaging_study())
 
     def _build_results(self) -> None:
         actions, card = self._page("Results", PAGES[2][2])
         self._actions(actions, [("Open", self.open_report), ("Correct…", self.correct_report),
-                                ("Export CSV…", self.export_results)])
+                                ("Export CSV…", self.export_results), ("|", None),
+                                ("Clear synced…", self.clear_synced)])
         bar = ttk.Frame(card, style="Inner.TFrame")
         bar.pack(fill="x", pady=(0, PAD), padx=4)
         self.v_search = tk.StringVar()
@@ -417,11 +433,27 @@ class MainWindow:
         ttk.Checkbutton(bar, text="Hide QC", variable=self.v_hideqc, command=self.refresh_results,
                         style="Card.TCheckbutton").pack(side="left", padx=PAD)
         ttk.Button(bar, text="Refresh", command=self.refresh_results).pack(side="right")
+        bar2 = ttk.Frame(card, style="Inner.TFrame")
+        bar2.pack(fill="x", pady=(0, PAD), padx=4)
+        ttk.Label(bar2, text="Show", style="Card.TLabel").pack(side="left")
+        self.v_rshow = tk.StringVar(value=SHOW_CHOICES[0])
+        cb = ttk.Combobox(bar2, textvariable=self.v_rshow, state="readonly", width=16, values=list(SHOW_CHOICES))
+        cb.pack(side="left", padx=(6, PAD))
+        cb.bind("<<ComboboxSelected>>", lambda ev: self.refresh_results())
+        ttk.Label(bar2, text="Status", style="Card.TLabel").pack(side="left")
+        self.v_rstatus = tk.StringVar(value="Any status")
+        cb = ttk.Combobox(bar2, textvariable=self.v_rstatus, state="readonly", width=16, values=list(STATUS_CHOICES))
+        cb.pack(side="left", padx=(6, PAD * 2))
+        cb.bind("<<ComboboxSelected>>", lambda ev: self.refresh_results())
+        # At a glance: how many of the rows listed synced, are on their way, or need someone
+        self.l_rsummary = ttk.Label(bar2, text="", style="CardHint.TLabel")
+        self.l_rsummary.pack(side="left")
         holder = self._holder(card)
         self.t_res = make_tree(holder, [
-            ("time", "Received", 150, 0), ("device", "Instrument", 190, 60), ("specimen", "Specimen", 120),
-            ("pid", "Patient ID", 110), ("pname", "Patient", 180, 80), ("tests", "Tests", 60), ("abn", "Abnormal", 70),
-            ("kind", "Type", 80), ("delivery", "Delivery", 100), ("problem", "Delivery problem", 260, 700)])
+            ("status", "Sync status", 165, 0), ("time", "Received", 150, 0), ("device", "Instrument / device", 170, 60),
+            ("kind", "Type", 90), ("specimen", "Specimen / accession", 130), ("pid", "Patient ID", 110),
+            ("pname", "Patient", 170, 80), ("tests", "Tests / images", 100), ("abn", "Abnormal", 70),
+            ("problem", "Problem", 260, 700)])
         self.t_res.bind("<Double-1>", lambda e: self.open_report())
         self.t_res.bind("<Return>", lambda e: self.open_report())
         bind_context_menu(self.t_res, self._results_menu)
@@ -534,7 +566,7 @@ class MainWindow:
                     self._update_links()
                     self._dirty["imaging"] = self._dirty["devices"] = True
                 elif kind == "imaging":
-                    self._dirty["imaging"] = self._dirty["devices"] = True
+                    self._dirty["imaging"] = self._dirty["devices"] = self._dirty["results"] = True
                 elif kind in ("alert", "error"):
                     # Problems nobody would otherwise see until they open the right page.
                     self.tray.notify(str(data))
@@ -590,7 +622,9 @@ class MainWindow:
 
     def _refresh_current(self) -> None:
         tab = self.current
-        if tab == "Results" and self._dirty["results"]:
+        if tab == "Results" and (self._dirty["results"] or (
+                self.engine.imaging_on and time.monotonic() - self._last_results > 10)):
+            # imaging deliveries finish without an event, so the studies' status is re-read now and then
             self.refresh_results()
         elif tab == "Delivery" and self._dirty["delivery"]:
             self.refresh_delivery()
@@ -870,6 +904,7 @@ class MainWindow:
 
     def refresh_results(self) -> None:
         self._dirty["results"] = False
+        self._last_results = time.monotonic()
         device_id = ""
         if self.v_rdev.get() != "All":
             device_id = next((d["id"] for d in self.cfg.get("devices", []) if d.get("name") == self.v_rdev.get()), "")
@@ -882,27 +917,85 @@ class MainWindow:
             since = now - timedelta(days=7)
         elif period == "Last 30 days":
             since = now - timedelta(days=30)
-        rows_db = self.db.recent_reports(limit=2000, search=self.v_search.get().strip(), device_id=device_id,
-                                         since=since.astimezone(UTC).isoformat() if since else None,
-                                         include_qc=not self.v_hideqc.get())
-        rows = []
-        for r in rows_db:
-            statuses = (r["delivery"] or "").split(",") if r["delivery"] else []
-            if not statuses:
-                delivery = "not routed"
-            elif all(s == "sent" for s in statuses):
-                delivery = "sent"
-            elif any(s == "failed" for s in statuses):
-                delivery = "FAILED"
-            else:
-                delivery = "waiting"
-            tags = ("failed",) if delivery == "FAILED" else ("qc",) if r["is_qc"] else (
-                ("abnormal",) if r["abnormal_count"] else ())
-            problem = one_line(r["delivery_error"]) if delivery != "sent" else ""
-            rows.append((str(r["id"]), (local_ts(r["received_at"]), self._device_name(r["device_id"]), r["specimen_id"] or "",
-                                        r["patient_id"] or "", r["patient_name"] or "", r["observation_count"],
-                                        r["abnormal_count"] or "", _kind(r), delivery, problem), tags))
-        replace_rows(self.t_res, rows)
+        search = self.v_search.get().strip()
+        show = self.v_rshow.get()
+        wanted = STATUS_CHOICES.get(self.v_rstatus.get())
+        rows: list[tuple[float, tuple[str, tuple, tuple[str, ...]]]] = []
+        tally: dict[str, int] = {}
+
+        def add(when: float, iid: str, state: sync_status.SyncState, values: tuple) -> None:
+            tally[state.state] = tally.get(state.state, 0) + 1
+            if wanted is None or state.state in wanted:
+                rows.append((when, (iid, (state.label, *values), (state.tag,))))
+
+        if show != "Imaging":
+            for r in self.db.recent_reports(limit=2000, search=search, device_id=device_id,
+                                            since=since.astimezone(UTC).isoformat() if since else None,
+                                            include_qc=not self.v_hideqc.get()):
+                statuses = (r["delivery"] or "").split(",") if r["delivery"] else []
+                state = sync_status.lab_state(statuses, bool(r["delivery_error"]), corrected=bool(r["revision"]))
+                problem = (sync_status.NOT_ROUTED_REASON if state.state == sync_status.NOT_ROUTED
+                           else one_line(r["delivery_error"]) if not state.synced else "")
+                try:
+                    when = datetime.fromisoformat(r["received_at"]).timestamp()
+                except (TypeError, ValueError):
+                    when = 0.0
+                add(when, str(r["id"]), state, (
+                    local_ts(r["received_at"]), self._device_name(r["device_id"]), _kind(r), r["specimen_id"] or "",
+                    r["patient_id"] or "", r["patient_name"] or "", r["observation_count"],
+                    f"▲ {r['abnormal_count']}" if r["abnormal_count"] else "", problem))
+        # Imaging studies have no instrument of the analyzer list: shown unless one is picked
+        store = self.engine.imaging_store() if show != "Lab results" and not device_id else None
+        if store is not None:
+            self._studies = {}
+            for st in store.recent_studies(limit=500, search=search, since=since.timestamp() if since else None):
+                state = self._study_state(st)
+                iid = IMG_PREFIX + (st["study_instance_uid"] or "")
+                self._studies[iid] = st
+                modality = st["modalities"] or st["modality"] or ""
+                n = st["instances"]
+                add(st["last_received"], iid, state, (
+                    datetime.fromtimestamp(st["last_received"]).strftime("%Y-%m-%d %H:%M:%S"),
+                    self._imaging_device(st), "Imaging" + (f" {modality}" if modality else ""),
+                    st["accession_number"] or "", st["patient_id"] or "", st["patient_name"] or "",
+                    f"{n} image{'' if n == 1 else 's'}", "",
+                    sync_status.NOT_ROUTED_REASON if state.state == sync_status.NOT_ROUTED
+                    else "" if state.synced else self._study_problem(st)))
+        rows.sort(key=lambda x: x[0], reverse=True)
+        replace_rows(self.t_res, [r for _, r in rows])
+        order = ((sync_status.SYNCED, "synced"), (sync_status.SENDING, "sending"),
+                 (sync_status.RETRYING, "retrying"), (sync_status.HELD, "waiting for order"),
+                 (sync_status.FAILED, "failed"), (sync_status.NOT_ROUTED, "not sent"))
+        parts = [f"{tally[k]} {label}" for k, label in order if tally.get(k)]
+        self.l_rsummary.configure(text=" · ".join(parts) or "Nothing received in this period")
+
+    def _imaging_names(self) -> dict[str, str]:
+        return {d.get("id"): d.get("name") or d.get("id") for d in (self.cfg.get("imaging") or {}).get("destinations") or []}
+
+    def _imaging_device(self, st: dict[str, Any]) -> str:
+        """Name the imaging device as configured (allowed devices), else by its AE title."""
+        ae = st.get("calling_ae") or ""
+        nodes = list((self.cfg.get("imaging") or {}).get("local_nodes") or [])
+        if self.engine.imaging is not None:
+            for group in (self.engine.imaging.settings.get("remote_nodes") or {}).values():
+                nodes += group or []
+        for node in nodes:
+            if ae and node.get("ae_title") == ae and node.get("name"):
+                return node["name"]
+        return ae or st.get("station_name") or ""
+
+    @staticmethod
+    def _study_state(st: dict[str, Any]) -> sync_status.SyncState:
+        counts: dict[str, int] = {}
+        for entry in st["destinations"].values():
+            for k, n in entry["counts"].items():
+                counts[k] = counts.get(k, 0) + n
+        has_error = any(e.get("last_error") for e in st["destinations"].values())
+        return sync_status.imaging_state(counts, has_error)
+
+    @staticmethod
+    def _study_problem(st: dict[str, Any]) -> str:
+        return one_line(next((e["last_error"] for e in st["destinations"].values() if e.get("last_error")), "") or "")
 
     def refresh_delivery(self) -> None:
         self._dirty["delivery"] = False
@@ -972,7 +1065,8 @@ class MainWindow:
                 parts.append(f"Last refused: {status['last_refused']}")
             self.l_img_queue.configure(text=" · ".join(parts))
         rows = []
-        names = {d.get("id"): d.get("name") or d.get("id") for d in img_cfg.get("destinations") or []}
+        names = self._imaging_names()
+        self._studies = getattr(self, "_studies", {})
         for st in self.engine.imaging.store.recent_studies(limit=200):
             dests = st["destinations"]
 
@@ -986,14 +1080,16 @@ class MainWindow:
                     return "sending"
                 return "delivered" if c.get("done") else ""
 
-            problem = next((e["last_error"] for e in dests.values() if e.get("last_error")), "") or ""
+            problem = self._study_problem(st)
             delivery = " · ".join(f"{names.get(k, k)}: {summary(e) or '–'}" for k, e in sorted(dests.items())) or "–"
-            states_ = {k for e in dests.values() for k in e["counts"]}
-            tags = ("problem",) if "failed" in states_ else ("waiting",) if states_ & {"held", "pending", "sending"} else ()
-            rows.append((st["study_instance_uid"] or "unknown", (
-                datetime.fromtimestamp(st["last_received"]).strftime("%Y-%m-%d %H:%M:%S"), st["patient_name"] or "",
-                st["accession_number"] or "", st["modality"] or "", st["study_description"] or "",
-                st["calling_ae"] or "", st["instances"], delivery, problem), tags))
+            state = self._study_state(st)
+            iid = IMG_PREFIX + (st["study_instance_uid"] or "")
+            self._studies[iid] = st
+            rows.append((iid, (
+                state.label, datetime.fromtimestamp(st["last_received"]).strftime("%Y-%m-%d %H:%M:%S"),
+                st["patient_name"] or "", st["patient_id"] or "", st["accession_number"] or "",
+                st["modalities"] or st["modality"] or "", st["study_description"] or "", st["study_date"] or "",
+                self._imaging_device(st), st["instances"], delivery, problem), (state.tag,)))
         replace_rows(self.t_img, rows)
 
     def edit_imaging(self) -> None:
@@ -1005,11 +1101,24 @@ class MainWindow:
     def retry_imaging_selected(self) -> None:
         sel = self._selected(self.t_img)
         if sel:
-            self.retry_imaging(sel)
+            self.retry_imaging(sel.removeprefix(IMG_PREFIX))
 
     def retry_imaging(self, study_uid: str | None) -> None:
         fut = self.engine.call(self.engine.retry_imaging(study_uid))
-        fut.add_done_callback(lambda f: self.root.after(500, self.refresh_imaging))
+        fut.add_done_callback(lambda f: self._ui_calls.put(self._after_resend))
+
+    def open_imaging_study(self, iid: str | None = None) -> None:
+        """What was decoded from a study's headers, and where its images went."""
+        iid = iid or self._selected(self.t_img)
+        st = getattr(self, "_studies", {}).get(iid or "")
+        if st is None:
+            return
+        state = self._study_state(st)
+        failed = state.state in (sync_status.FAILED, sync_status.HELD, sync_status.RETRYING)
+        win = ImagingStudyWindow(self.root, st, self._imaging_names(), state.label, self._imaging_device(st),
+                                 on_retry=(lambda: self.retry_imaging(st["study_instance_uid"])) if failed else None)
+        if self.simulating:
+            win.title(f"SIMULATED (test data) · {win.title()}")
 
     def refresh_messages(self) -> None:
         self._dirty["messages"] = False
@@ -1195,6 +1304,9 @@ class MainWindow:
         rid = str(report_id) if report_id is not None else self._selected(self.t_res)
         if not rid:
             return
+        if rid.startswith(IMG_PREFIX):
+            self.open_imaging_study(rid)
+            return
         report = self.db.load_report(int(rid), with_attachments=True)
         if report is None:
             return
@@ -1216,7 +1328,15 @@ class MainWindow:
 
     def correct_report(self, report_id: int | None = None) -> None:
         """Fix the patient, specimen or a value of a result that was entered wrongly on the instrument."""
-        rid = report_id if report_id is not None else (int(self._selected(self.t_res) or 0) or None)
+        if report_id is None:
+            sel = self._selected(self.t_res) or ""
+            if sel.startswith(IMG_PREFIX):
+                messagebox.showinfo("Correct", "Imaging studies are corrected on the imaging device or in the PACS: "
+                                    "fix the patient or accession there and send the study again. LabSync replaces "
+                                    "the images it already has.", parent=self.root)
+                return
+            report_id = int(sel or 0) or None
+        rid = report_id
         if rid is None:
             return
         report = self.db.load_report(rid)
@@ -1267,6 +1387,10 @@ class MainWindow:
 
     def _results_menu(self, menu: tk.Menu, ids: tuple[str, ...]) -> None:
         """Right-click on Results: open, send again, copy."""
+        studies = [i for i in ids if i.startswith(IMG_PREFIX)]
+        if studies:
+            self._imaging_menu(menu, ids, studies)
+            return
         report_ids = [int(i) for i in ids]
         rows = self._report_rows(ids)
         many = len(report_ids) > 1
@@ -1302,6 +1426,62 @@ class MainWindow:
             values = [str(r.get(key, "")) for r in rows if r.get(key)]
             menu.add_command(label=label, command=lambda v=values: copy_text(self.root, "\n".join(v)),
                              state="normal" if values else "disabled")
+
+    def _imaging_menu(self, menu: tk.Menu, ids: tuple[str, ...], studies: list[str]) -> None:
+        """Right-click on imaging studies in Results."""
+        known = [self._studies[i] for i in studies if i in getattr(self, "_studies", {})]
+        menu.add_command(label="Open", command=lambda: self.open_imaging_study(studies[0]),
+                         state="normal" if len(ids) == 1 else "disabled")
+        stuck = [st for st in known if self._study_state(st).state in sync_status.NEEDS_ATTENTION]
+
+        def retry() -> None:
+            for st in stuck:
+                self.retry_imaging(st["study_instance_uid"])
+
+        menu.add_command(label="Retry delivery" if len(stuck) < 2 else f"Retry delivery ({len(stuck)} studies)",
+                         command=retry, state="normal" if stuck else "disabled")
+        menu.add_separator()
+        rows = self._report_rows(ids)
+        for key, label in (("specimen", "Copy accession number"), ("pid", "Copy patient ID"),
+                           ("problem", "Copy delivery problem")):
+            values = [str(r.get(key, "")) for r in rows if r.get(key)]
+            menu.add_command(label=label, command=lambda v=values: copy_text(self.root, "\n".join(v)),
+                             state="normal" if values else "disabled")
+
+    def clear_synced(self) -> None:
+        """Delete every result and imaging study that reached all its destinations, after confirming."""
+        counts = self.engine.synced_counts()
+        space = ("simulation (test) data only; real results are not touched" if self.simulating
+                 else "real data only; simulation test data is kept apart and not touched")
+        if not counts["results"] and not counts["studies"]:
+            messagebox.showinfo("Clear synced", "Nothing to clear: no result or imaging study has been delivered "
+                                "to all of its destinations yet.", parent=self.root)
+            return
+        what = []
+        if counts["results"]:
+            what.append(f"{counts['results']} lab result{'' if counts['results'] == 1 else 's'}")
+        if counts["studies"]:
+            what.append(f"{counts['studies']} imaging stud{'y' if counts['studies'] == 1 else 'ies'} "
+                        f"({counts['images']} image{'' if counts['images'] == 1 else 's'}, files included)")
+        if not messagebox.askyesno(
+                "Clear synced data",
+                f"Delete {' and '.join(what)} that synced to every destination?\n\n"
+                "Anything still sending, retrying, waiting for an order, failed or not sent is kept. "
+                f"This works on {space}.\n\nThis cannot be undone.", icon="warning", default="no",
+                parent=self.root):
+            return
+
+        def done(fut) -> None:
+            try:
+                n = fut.result()
+                text = (f"Cleared {n['results']} synced result(s) and {n['studies']} imaging study(ies) "
+                        f"({n['images']} image(s))")
+            except Exception as exc:  # shown, not raised: this runs on the window's thread
+                log.exception("clear synced failed")
+                text = f"Could not clear synced data: {exc}"
+            self._ui_calls.put(lambda: (self.l_status.configure(text=text), self._after_resend()))
+
+        self.engine.call(self.engine.clear_synced()).add_done_callback(done)
 
     def _failed_menu(self, menu: tk.Menu, ids: tuple[str, ...]) -> None:
         """Right-click on Failed deliveries."""
@@ -1352,7 +1532,7 @@ class MainWindow:
         futures[-1].add_done_callback(lambda f: self.root.after(300, self._after_resend))
 
     def _after_resend(self) -> None:
-        self._dirty["results"] = self._dirty["delivery"] = True
+        self._dirty["results"] = self._dirty["delivery"] = self._dirty["imaging"] = True
         self._refresh_current()
 
     def open_report_message(self, report_id: int) -> None:
@@ -1372,20 +1552,22 @@ class MainWindow:
                                             initialfile=f"labsync-results-{datetime.now():%Y%m%d}.csv")
         if not path:
             return
-        ids = [int(i) for i in self.t_res.get_children("")]
+        ids = [int(i) for i in self.t_res.get_children("") if not i.startswith(IMG_PREFIX)]
+        keys = list(self.t_res["columns"])
         with open(path, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerow(["received_at", "instrument", "specimen_id", "patient_id", "patient_name", "qc", "code", "name",
-                        "value", "units", "reference_range", "flags", "status", "observed_at"])
+                        "value", "units", "reference_range", "flags", "status", "observed_at", "sync_status"])
             for rid in ids:
                 rep = self.db.load_report(rid)
                 if rep is None:
                     continue
-                meta = self.t_res.item(str(rid), "values")
+                meta = dict(zip(keys, self.t_res.item(str(rid), "values"), strict=False))
+                sync = str(meta.get("status", "")).lstrip("✓✕⚠…– ").strip()
                 for o in rep.observations:
-                    w.writerow([meta[0], meta[1], rep.specimen.id, rep.patient.id, rep.patient.name.full,
-                                "Y" if rep.is_qc else "", o.code, o.name, o.value, o.units, o.reference_range,
-                                " ".join(o.flags), o.status, o.observed_at])
+                    w.writerow([meta.get("time", ""), meta.get("device", ""), rep.specimen.id, rep.patient.id,
+                                rep.patient.name.full, "Y" if rep.is_qc else "", o.code, o.name, o.value, o.units,
+                                o.reference_range, " ".join(o.flags), o.status, o.observed_at, sync])
         self.l_status.configure(text=f"Exported {len(ids)} reports to {path}")
 
     # ================================================================== app lifecycle
