@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS labsync_meta (
 );
 
 -- Audit trail of corrections made in LabSync (wrong patient, specimen or value entered on the instrument).
--- Never updated or deleted by LabSync; removed only with the result itself (retention purge).
+-- Never updated or deleted by LabSync; removed only with the result itself (retention purge, Clear synced).
 CREATE TABLE IF NOT EXISTS report_corrections (
     id INTEGER PRIMARY KEY,
     report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
@@ -565,6 +565,34 @@ class Database:
                 "DELETE FROM messages WHERE received_at < ? AND id NOT IN (SELECT message_id FROM reports"
                 " WHERE message_id IS NOT NULL)", (cutoff,))
             return cur.rowcount
+
+    # A result is synced when it was routed somewhere and every one of its deliveries went through
+    # (a correction puts them back to pending, so a corrected result counts again only once resent).
+    _SYNCED = ("EXISTS (SELECT 1 FROM outbox o WHERE o.report_id=r.id)"
+               " AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.report_id=r.id AND o.status!='sent')")
+
+    def synced_count(self) -> int:
+        """How many results 'Clear synced' would delete."""
+        return self.query(f"SELECT COUNT(*) AS n FROM reports r WHERE {self._SYNCED}")[0]["n"]
+
+    def clear_synced(self) -> int:
+        """Delete every result that has been delivered to all its destinations, with its values,
+        attachments, delivery rows, correction history and (when no other result uses it) the raw
+        message. Results waiting, retrying, failed or never routed are not touched."""
+        with self._tx() as c:
+            rows = c.execute(f"SELECT r.id, r.message_id FROM reports r WHERE {self._SYNCED}").fetchall()
+            if not rows:
+                return 0
+            ids = [r["id"] for r in rows]
+            message_ids = sorted({r["message_id"] for r in rows if r["message_id"] is not None})
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                c.execute(f"DELETE FROM reports WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+            for i in range(0, len(message_ids), 500):
+                chunk = message_ids[i:i + 500]
+                c.execute(f"DELETE FROM messages WHERE id IN ({','.join('?' * len(chunk))})"
+                          " AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.message_id=messages.id)", chunk)
+            return len(ids)
 
     # ------------------------------------------------------------------ reads
     def due_outbox(self, destination_id: str, limit: int = 50) -> list[sqlite3.Row]:

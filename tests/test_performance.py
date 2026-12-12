@@ -26,7 +26,7 @@ SELECT i.study_instance_uid, MAX(i.patient_name) AS patient_name, MAX(i.patient_
        MAX(i.study_description) AS study_description, MAX(i.calling_ae) AS calling_ae,
        MIN(i.received_at) AS first_received, MAX(i.received_at) AS last_received,
        COUNT(DISTINCT i.id) AS instances
-FROM instances i JOIN deliveries d ON d.instance_id = i.id
+FROM instances i
 WHERE i.superseded = 0
 GROUP BY i.study_instance_uid
 ORDER BY last_received DESC LIMIT ?"""
@@ -52,7 +52,10 @@ def _fill(store: Store, studies: int, per_study: int, with_null: bool = True) ->
             rows.append((iid, f"lone.{s}", "1.2", uid, "series", "", "", "", "", "CT", "CT1", "", f"/x/{iid}.dcm", 1,
                          base + s * 10 + 9, 0, 0))
     with store.transaction() as db:
-        db.executemany("INSERT INTO instances VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        db.executemany("INSERT INTO instances (id, sop_instance_uid, sop_class_uid, study_instance_uid,"
+                       " series_instance_uid, accession_number, patient_id, patient_name, study_description, modality,"
+                       " calling_ae, peer_ip, path, size, received_at, superseded, file_deleted)"
+                       " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         db.executemany("INSERT INTO deliveries VALUES (?,?,?,?,?,?,?,?,?,?)", deliveries)
 
 
@@ -63,7 +66,8 @@ def test_recent_studies_matches_the_full_aggregate(tmp_path):
         for limit in (1, 5, 17, 40, 100):
             expected = [dict(r) for r in db.execute(OLD_RECENT_STUDIES, (limit,))]
             got = store.recent_studies(limit=limit)
-            assert [{k: v for k, v in g.items() if k != "destinations"} for g in got] == expected
+            # Every study received is listed, also one whose images were never queued for a destination
+            assert [{k: g[k] for k in expected[0]} for g in got] == expected
             for g in got:
                 states = db.execute(
                     "SELECT d.destination, d.state, COUNT(*) FROM deliveries d JOIN instances i ON i.id = d.instance_id"

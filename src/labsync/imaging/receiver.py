@@ -50,6 +50,47 @@ def _tag(ds, name: str) -> str:
         return ""
 
 
+def person_name(value: str) -> str:
+    """A DICOM person name (``Family^Given^Middle^Prefix^Suffix``, optionally followed by ``=``
+    ideographic and phonetic forms) shown the way LabSync shows lab patients: ``Given Middle Family``."""
+    first = str(value or "").split("=")[0]
+    parts = [p.strip() for p in first.split("^")] + [""] * 5
+    family, given, middle, prefix, suffix = parts[:5]
+    return " ".join(p for p in (prefix, given, middle, family, suffix) if p).strip()
+
+
+def _date(value: str) -> str:
+    """DICOM DA ``YYYYMMDD`` as ``YYYY-MM-DD``; anything else as sent."""
+    v = str(value or "").strip()
+    return f"{v[:4]}-{v[4:6]}-{v[6:8]}" if len(v) == 8 and v.isdigit() else v
+
+
+def dicom_meta(ds) -> dict:
+    """What LabSync decodes from an image's header: who, which order, what kind of study."""
+    study_date = _date(_tag(ds, "StudyDate") or _tag(ds, "SeriesDate") or _tag(ds, "AcquisitionDate"))
+    study_time = _tag(ds, "StudyTime")
+    if study_date and len(study_time) >= 4 and study_time[:4].isdigit():
+        study_date += f" {study_time[:2]}:{study_time[2:4]}"
+    return {
+        "sop_instance_uid": _tag(ds, "SOPInstanceUID"),
+        "sop_class_uid": _tag(ds, "SOPClassUID"),
+        "study_instance_uid": _tag(ds, "StudyInstanceUID"),
+        "series_instance_uid": _tag(ds, "SeriesInstanceUID"),
+        "accession_number": _tag(ds, "AccessionNumber"),
+        "patient_id": _tag(ds, "PatientID"),
+        "patient_name": person_name(_tag(ds, "PatientName")),
+        "study_description": _tag(ds, "StudyDescription") or _tag(ds, "SeriesDescription"),
+        "modality": _tag(ds, "Modality"),
+        "study_date": study_date,
+        "patient_birth_date": _date(_tag(ds, "PatientBirthDate")),
+        "patient_sex": _tag(ds, "PatientSex"),
+        "referring_physician": person_name(_tag(ds, "ReferringPhysicianName")),
+        "body_part": _tag(ds, "BodyPartExamined"),
+        "institution": _tag(ds, "InstitutionName"),
+        "station_name": _tag(ds, "StationName"),
+    }
+
+
 def ip_matches(ip: str, allowed: str) -> bool:
     allowed = (allowed or "").strip()
     if not allowed:
@@ -171,15 +212,9 @@ class Receiver:
         os.replace(tmp, final)
         fsync_dir(folder)
         meta = {
+            **dicom_meta(ds),
             "sop_instance_uid": sop_uid,
-            "sop_class_uid": _tag(ds, "SOPClassUID"),
             "study_instance_uid": study_uid,
-            "series_instance_uid": _tag(ds, "SeriesInstanceUID"),
-            "accession_number": _tag(ds, "AccessionNumber"),
-            "patient_id": _tag(ds, "PatientID"),
-            "patient_name": _tag(ds, "PatientName").replace("^", " ").strip(),
-            "study_description": _tag(ds, "StudyDescription"),
-            "modality": _tag(ds, "Modality"),
             "calling_ae": calling_ae,
             "peer_ip": peer_ip,
             "path": str(final),
@@ -308,15 +343,7 @@ class Receiver:
                 logger.warning("unreadable file left on disk: %s", path)
                 continue
             meta = {
-                "sop_instance_uid": _tag(ds, "SOPInstanceUID"),
-                "sop_class_uid": _tag(ds, "SOPClassUID"),
-                "study_instance_uid": _tag(ds, "StudyInstanceUID"),
-                "series_instance_uid": _tag(ds, "SeriesInstanceUID"),
-                "accession_number": _tag(ds, "AccessionNumber"),
-                "patient_id": _tag(ds, "PatientID"),
-                "patient_name": _tag(ds, "PatientName").replace("^", " ").strip(),
-                "study_description": _tag(ds, "StudyDescription"),
-                "modality": _tag(ds, "Modality"),
+                **dicom_meta(ds),
                 "calling_ae": "",
                 "peer_ip": "",
                 "path": str(path),

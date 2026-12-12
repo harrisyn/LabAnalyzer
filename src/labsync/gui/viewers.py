@@ -1,16 +1,21 @@
-"""Read-only windows: result detail and raw message viewer."""
+"""Read-only windows: result detail, imaging study detail and raw message viewer."""
 
 from __future__ import annotations
 
 import io
 import tkinter as tk
 from collections.abc import Callable
+from datetime import datetime
 from tkinter import filedialog, ttk
 from typing import Any
 
 from ..models import Report, escape_control
 from . import theme
 from .common import PAD, center_on, local_ts, make_tree
+
+DELIVERY_WORDS = {"sent": "✓ Sent", "failed": "✕ Failed", "pending": "… Waiting", "sending": "… Sending"}
+IMAGE_WORDS = {"done": "✓ Sent", "failed": "✕ Failed", "pending": "… Waiting", "sending": "… Sending",
+               "held": "⚠ Waiting for order"}
 
 
 def _raw_text_widget(parent: tk.Misc, raw: bytes) -> tk.Frame:
@@ -152,7 +157,9 @@ class ReportWindow(tk.Toplevel):
         dtree = make_tree(dl, [("dest", "Destination", 200), ("status", "Status", 90), ("attempts", "Attempts", 70),
                                ("sent", "Sent", 150), ("code", "HTTP", 60), ("error", "Last error", 380)], height=6)
         for row in delivery:
-            dtree.insert("", "end", values=(destinations.get(row["destination_id"], row["destination_id"]), row["status"],
+            dtree.insert("", "end", values=(destinations.get(row["destination_id"], row["destination_id"]),
+                                            DELIVERY_WORDS.get(row["status"], row["status"]) if row["status"] != "pending"
+                                            or not row["last_error"] else "⚠ Retrying",
                                             row["attempts"], local_ts(row["sent_at"]), row["response_code"] or "",
                                             row["last_error"] or ""))
         bar = ttk.Frame(dl)
@@ -190,4 +197,59 @@ class ReportWindow(tk.Toplevel):
             t.insert("1.0", "\n".join(report.comments))
             t.configure(state="disabled")
             t.pack(fill="both", expand=True)
+        center_on(self, parent)
+
+
+class ImagingStudyWindow(tk.Toplevel):
+    """What LabSync decoded from an imaging study's headers, and where its images went."""
+
+    def __init__(self, parent: tk.Misc, study: dict[str, Any], destinations: dict[str, str], status_label: str,
+                 device: str, on_retry: Callable[[], None] | None = None):
+        super().__init__(parent)
+        self.title(f"Accession {study.get('accession_number') or '—'}")
+        self.geometry(f"{theme.px(1000)}x{theme.px(560)}")
+        _window_look(self)
+        top = ttk.Frame(self, padding=PAD)
+        top.pack(fill="x")
+        when = study.get("last_received")
+        facts = [
+            ("Accession", study.get("accession_number")), ("Patient ID", study.get("patient_id")),
+            ("Name", study.get("patient_name")), ("Birth date", study.get("patient_birth_date")),
+            ("Sex", study.get("patient_sex")), ("Modality", study.get("modalities") or study.get("modality")),
+            ("Body part", study.get("body_part")), ("Study date", study.get("study_date")),
+            ("Study", study.get("study_description")), ("Referring", study.get("referring_physician")),
+            ("Device", device), ("Institution", study.get("institution")),
+            ("Images", study.get("instances")),
+            ("Received", datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M:%S") if when else ""),
+            ("Sync status", status_label), ("Study UID", study.get("study_instance_uid")),
+        ]
+        for i, (k, v) in enumerate(facts):
+            ttk.Label(top, text=k, style="Hint.TLabel").grid(row=i // 4 * 2, column=i % 4, sticky="w", padx=(0, 24))
+            ttk.Label(top, text=str(v) if v not in (None, "") else "—", style="Value.TLabel",
+                      wraplength=theme.px(220)).grid(row=i // 4 * 2 + 1, column=i % 4, sticky="nw", padx=(0, 24),
+                                                     pady=(0, 8))
+        if on_retry is not None:
+            def retry() -> None:
+                on_retry()
+                self.destroy()
+
+            ttk.Button(top, text="Retry delivery", command=retry).grid(row=0, column=4, rowspan=2, sticky="ne")
+            top.columnconfigure(4, weight=1)
+        dl = ttk.Frame(self, padding=(PAD, 0, PAD, PAD))
+        dl.pack(fill="both", expand=True)
+        dtree = make_tree(dl, [("dest", "Destination", 200), ("status", "Status", 160, 0), ("images", "Images", 70),
+                               ("sent", "Last sent", 150), ("error", "Last error", 380, 600)], height=4)
+        i = 0
+        for dest_id, entry in sorted((study.get("destinations") or {}).items()):
+            for state, n in sorted(entry["counts"].items()):
+                done_at = entry.get("done_at") if state == "done" else None
+                dtree.insert("", "end", iid=str(i), values=(
+                    destinations.get(dest_id, dest_id), IMAGE_WORDS.get(state, state), n,
+                    datetime.fromtimestamp(done_at).strftime("%Y-%m-%d %H:%M:%S") if done_at else "",
+                    (entry.get("last_error") or "") if state != "done" else ""))
+                i += 1
+        if not i:
+            dtree.insert("", "end", iid="none", values=("No destination", "– Not sent", study.get("instances"), "",
+                                                        "No imaging destination was set up when these images "
+                                                        "arrived."))
         center_on(self, parent)

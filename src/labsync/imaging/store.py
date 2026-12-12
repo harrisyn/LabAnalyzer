@@ -70,6 +70,20 @@ CREATE TABLE IF NOT EXISTS events (
 
 OPEN_STATES = ("pending", "sending", "held")
 
+# Decoded from the DICOM header, added after the first release. Added in place when missing, so an
+# older queue opens without losing anything (ALTER TABLE ... ADD COLUMN is instant in SQLite).
+DETAIL_COLUMNS = ("study_date", "patient_birth_date", "patient_sex", "referring_physician", "body_part",
+                  "institution", "station_name")
+
+# A study is synced when every image went to every destination it was queued for: no image without
+# a delivery (never routed) and no delivery that isn't done. Superseded copies count as done.
+_STUDY_SYNCED = """
+    SUM(CASE WHEN EXISTS (SELECT 1 FROM deliveries d WHERE d.instance_id = i.id AND d.state != 'done')
+             THEN 1 ELSE 0 END) = 0
+    AND SUM(CASE WHEN i.superseded = 0 AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.instance_id = i.id)
+             THEN 1 ELSE 0 END) = 0
+"""
+
 
 class Store:
     def __init__(self, path: Path):
@@ -78,6 +92,14 @@ class Store:
         self._write_lock = threading.Lock()
         with self.connect() as db:
             db.executescript(SCHEMA)
+            have = {r["name"] for r in db.execute("PRAGMA table_info(instances)")}
+            for column in DETAIL_COLUMNS:
+                if column not in have:
+                    try:
+                        db.execute(f"ALTER TABLE instances ADD COLUMN {column} TEXT")
+                    except sqlite3.OperationalError as exc:  # another process added it a moment ago
+                        if "duplicate column" not in str(exc).lower():
+                            raise
             # A crash mid-send leaves rows in "sending": they are due again.
             db.execute("UPDATE deliveries SET state = 'pending' WHERE state = 'sending'")
 
@@ -133,11 +155,14 @@ class Store:
             cur = db.execute(
                 """INSERT INTO instances (sop_instance_uid, sop_class_uid, study_instance_uid, series_instance_uid,
                        accession_number, patient_id, patient_name, study_description, modality, calling_ae,
-                       peer_ip, path, size, received_at)
+                       peer_ip, path, size, received_at, study_date, patient_birth_date, patient_sex,
+                       referring_physician, body_part, institution, station_name)
                    VALUES (:sop_instance_uid, :sop_class_uid, :study_instance_uid, :series_instance_uid,
                        :accession_number, :patient_id, :patient_name, :study_description, :modality,
-                       :calling_ae, :peer_ip, :path, :size, :received_at)""",
-                {**meta, "received_at": meta.get("received_at", now)},
+                       :calling_ae, :peer_ip, :path, :size, :received_at, :study_date, :patient_birth_date,
+                       :patient_sex, :referring_physician, :body_part, :institution, :station_name)""",
+                {**{c: meta.get(c) or None for c in DETAIL_COLUMNS}, **meta,
+                 "received_at": meta.get("received_at", now)},
             )
             instance_id = cur.lastrowid
             for dest in destinations:
@@ -267,8 +292,14 @@ class Store:
         return {"by_destination": by_dest, "totals": totals, "received_24h": today,
                 "files_on_disk": on_disk[0], "bytes_on_disk": on_disk[1]}
 
-    def recent_studies(self, limit: int = 50, problems_only: bool = False) -> list[dict]:
-        """The latest studies (newest image first) with per-destination delivery counts.
+    def recent_studies(self, limit: int = 50, problems_only: bool = False, search: str = "",
+                       since: float | None = None) -> list[dict]:
+        """The latest studies (newest image first) with per-destination delivery counts and the
+        details decoded from their headers. Studies whose images were never queued for any
+        destination are included (with no destinations), so nothing received is hidden.
+
+        ``search`` matches patient name or ID, accession number or study description; ``since``
+        (epoch seconds) leaves out studies whose newest image came before it.
 
         Three indexed queries whatever the size of the queue: walk instances newest first (received
         index) until ``limit`` studies are seen, then aggregate just those studies. The window
@@ -277,15 +308,22 @@ class Store:
         with self.connect() as db:
             uids: list = []
             seen: set = set()
+            where, params = ["i.superseded = 0"], []
+            if since is not None:
+                where.append("i.received_at >= ?")
+                params.append(since)
+            if search:
+                where.append("(i.patient_name LIKE ? OR i.patient_id LIKE ? OR i.accession_number LIKE ?"
+                             " OR i.study_description LIKE ?)")
+                params += [f"%{search}%"] * 4
             if problems_only:
                 cur = db.execute(
-                    """SELECT i.study_instance_uid FROM instances i JOIN deliveries d ON d.instance_id = i.id
-                       WHERE i.superseded = 0 AND d.state IN ('held', 'failed') ORDER BY i.received_at DESC""")
+                    f"""SELECT i.study_instance_uid FROM instances i JOIN deliveries d ON d.instance_id = i.id
+                        WHERE {' AND '.join(where)} AND d.state IN ('held', 'failed')
+                        ORDER BY i.received_at DESC""", params)
             else:
-                cur = db.execute(
-                    """SELECT i.study_instance_uid FROM instances i
-                       WHERE i.superseded = 0 AND EXISTS (SELECT 1 FROM deliveries d WHERE d.instance_id = i.id)
-                       ORDER BY i.received_at DESC""")
+                cur = db.execute(f"SELECT i.study_instance_uid FROM instances i WHERE {' AND '.join(where)}"
+                                 " ORDER BY i.received_at DESC", params)
             for (uid,) in cur:
                 if uid not in seen:
                     seen.add(uid)
@@ -299,29 +337,70 @@ class Store:
             marks = ",".join("?" * len(named)) or "NULL"
             match = f"(i.study_instance_uid IN ({marks})" + (" OR i.study_instance_uid IS NULL)" if None in seen
                                                             else ")")
+            details = ", ".join(f"MAX(i.{c}) AS {c}" for c in DETAIL_COLUMNS)
             studies = {
                 r["study_instance_uid"]: r for r in db.execute(
                     f"""SELECT i.study_instance_uid, MAX(i.patient_name) AS patient_name,
                                MAX(i.patient_id) AS patient_id, MAX(i.accession_number) AS accession_number,
                                MAX(i.modality) AS modality, MAX(i.study_description) AS study_description,
-                               MAX(i.calling_ae) AS calling_ae, MIN(i.received_at) AS first_received,
-                               MAX(i.received_at) AS last_received, COUNT(DISTINCT i.id) AS instances
-                        FROM instances i JOIN deliveries d ON d.instance_id = i.id
+                               MAX(i.calling_ae) AS calling_ae, MAX(i.peer_ip) AS peer_ip, {details},
+                               MIN(i.received_at) AS first_received,
+                               MAX(i.received_at) AS last_received, COUNT(DISTINCT i.id) AS instances,
+                               GROUP_CONCAT(DISTINCT i.modality) AS modalities
+                        FROM instances i
                         WHERE i.superseded = 0 AND {match}
                         GROUP BY i.study_instance_uid""", named)}
             dests_by_study: dict = {}
             for st in db.execute(
                     f"""SELECT i.study_instance_uid, d.destination, d.state, COUNT(*) AS n,
-                               MAX(d.last_error) AS last_error, MAX(d.last_outcome) AS last_outcome
+                               MAX(d.last_error) AS last_error, MAX(d.last_outcome) AS last_outcome,
+                               MAX(d.done_at) AS done_at
                         FROM deliveries d JOIN instances i ON i.id = d.instance_id
                         WHERE i.superseded = 0 AND {match}
                         GROUP BY i.study_instance_uid, d.destination, d.state""", named):
                 dests = dests_by_study.setdefault(st["study_instance_uid"], {})
-                entry = dests.setdefault(st["destination"], {"counts": {}, "last_error": None})
+                entry = dests.setdefault(st["destination"], {"counts": {}, "last_error": None, "done_at": None})
                 entry["counts"][st["state"]] = st["n"]
                 if st["state"] != "done" and st["last_error"]:
                     entry["last_error"] = st["last_error"]
+                if st["state"] == "done":
+                    entry["done_at"] = st["done_at"]
             return [{**dict(studies[u]), "destinations": dests_by_study.get(u, {})} for u in uids if u in studies]
+
+    def _synced_studies(self, db) -> list[sqlite3.Row]:
+        return db.execute(
+            f"""SELECT i.study_instance_uid, COUNT(*) AS n FROM instances i
+                GROUP BY i.study_instance_uid
+                HAVING {_STUDY_SYNCED}
+                   AND SUM(CASE WHEN EXISTS (SELECT 1 FROM deliveries d WHERE d.instance_id = i.id)
+                                THEN 1 ELSE 0 END) > 0""").fetchall()
+
+    def synced_counts(self) -> tuple[int, int]:
+        """(studies, images) that 'Clear synced' would delete."""
+        with self.connect() as db:
+            rows = self._synced_studies(db)
+        return len(rows), sum(r["n"] for r in rows)
+
+    def clear_synced(self) -> tuple[int, int, list[str]]:
+        """Forget every study whose images all went to every destination they were queued for.
+
+        Studies with any image waiting, held for an order, failed or never routed are kept whole,
+        so a study is never split. Returns (studies, images, paths of files still on disk to delete)."""
+        with self.transaction() as db:
+            studies = [r["study_instance_uid"] for r in self._synced_studies(db)]
+            if not studies:
+                return 0, 0, []
+            rows = []
+            for uid in studies:
+                rows += db.execute("SELECT id, path, file_deleted FROM instances WHERE study_instance_uid IS ?",
+                                   (uid,)).fetchall()
+            ids = [r["id"] for r in rows]
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                marks = ",".join("?" * len(chunk))
+                db.execute(f"DELETE FROM deliveries WHERE instance_id IN ({marks})", chunk)
+                db.execute(f"DELETE FROM instances WHERE id IN ({marks})", chunk)
+        return len(studies), len(ids), [r["path"] for r in rows if not r["file_deleted"]]
 
     def events(self, limit: int = 100) -> list[dict]:
         with self.connect() as db:

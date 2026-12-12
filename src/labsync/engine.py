@@ -21,6 +21,7 @@ import copy
 import dataclasses
 import functools
 import logging
+import os
 import queue
 import threading
 import time
@@ -74,6 +75,7 @@ class Engine:
         self._failed_seen: dict[str, int] = {}
         self._started_at = 0.0
         self._orders = None
+        self._idle_store = None  # imaging queue opened read/clear-only while the module is off
 
     # ------------------------------------------------------------------ threading helpers
     def start_in_thread(self) -> None:
@@ -234,6 +236,43 @@ class Engine:
 
     def imaging_status(self) -> dict[str, Any] | None:
         return self.imaging.status() if self.imaging is not None else None
+
+    def imaging_store(self):
+        """The imaging queue, also when the module is off now but received images before (its studies
+        still show in Results and can be cleared). None if no image was ever received here."""
+        if self.imaging is not None:
+            return self.imaging.store
+        if self._idle_store is None and self.imaging_home is not None and (self.imaging_home / "imaging.db").exists():
+            from .imaging.store import Store
+            self._idle_store = Store(self.imaging_home / "imaging.db")
+        return self._idle_store
+
+    # ------------------------------------------------------------------ clear synced
+    def synced_counts(self) -> dict[str, int]:
+        """What 'Clear synced' would delete: results, imaging studies and their images."""
+        store = self.imaging_store()
+        studies, images = store.synced_counts() if store is not None else (0, 0)
+        return {"results": self.db.synced_count(), "studies": studies, "images": images}
+
+    async def clear_synced(self) -> dict[str, int]:
+        """Delete results and imaging studies that reached every destination. Nothing waiting,
+        retrying, failed, held for an order or never routed is touched. Works on the data space
+        LabSync runs in: in simulation mode only test data, in normal mode only real data."""
+        loop = asyncio.get_running_loop()
+        results = await loop.run_in_executor(None, self.db.clear_synced)
+        studies = images = 0
+        store = self.imaging_store()
+        if store is not None:
+            studies, images, paths = await loop.run_in_executor(None, store.clear_synced)
+            await loop.run_in_executor(None, _remove_files, paths, self.imaging_home / "images")
+            if studies:
+                store.log_event("info", f"Cleared {studies} synced stud{'y' if studies == 1 else 'ies'} "
+                                        f"({images} image{'' if images == 1 else 's'})")
+        log.info("cleared synced data%s: %d result(s), %d imaging stud%s (%d image(s))",
+                 " (simulation)" if self.simulation else "", results, studies, "y" if studies == 1 else "ies",
+                 images)
+        self._publish("imaging", None)
+        return {"results": results, "studies": studies, "images": images}
 
     # ------------------------------------------------------------------ plugin links
     def _sync_links(self) -> set[str]:
@@ -615,3 +654,20 @@ class Engine:
             return await sender.test()
         finally:
             await sender.close()
+
+
+def _remove_files(paths: list[str], root: Path) -> None:
+    """Delete cleared images from disk, then any folder left empty under ``root``."""
+    for path in paths:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("could not delete %s: %s", path, exc)
+    if root.exists():
+        for folder in sorted((p for p in root.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
