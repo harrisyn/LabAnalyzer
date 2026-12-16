@@ -80,6 +80,7 @@ class FakeSerenity:
         self.heartbeats: list[dict] = []
         self.status_override = None
         self.modalities = []
+        self.commands: list[dict] = []  # queue actions handed out with the heartbeat answer
         self.flaky_seen: set = set()
         self.lab_results: list[dict] = []
         self.hold_release: set = set()  # accession numbers whose order now exists
@@ -107,9 +108,12 @@ class FakeSerenity:
                 if outer.status_override:
                     return self._reply(outer.status_override, {"detail": "down"})
                 if self.path.endswith("/device-gateway/heartbeat"):
-                    outer.heartbeats.append(json.loads(body))
+                    beat = json.loads(body)
+                    outer.heartbeats.append(beat)
+                    done = {r.get("id") for r in (beat.get("report") or {}).get("command_results") or []}
+                    outer.commands = [c for c in outer.commands if c.get("id") not in done]
                     return self._reply(200, {"device": {"name": "GW"}, "organization": {"name": "Test Clinic"},
-                                             "modalities": outer.modalities})
+                                             "modalities": outer.modalities, "commands": outer.commands})
                 if self.path.endswith("/device-gateway/lab-results"):
                     payload = json.loads(body)
                     key = self.headers.get("Idempotency-Key")

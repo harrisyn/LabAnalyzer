@@ -233,11 +233,15 @@ class Store:
             )
 
     def retry(self, *, study_instance_uid: str | None = None, destination: str | None = None,
-              states: tuple = ("held", "failed", "pending")) -> int:
+              states: tuple = ("held", "failed", "pending"), study_instance_uids: Iterable[str] | None = None) -> int:
         clauses, params = [f"d.state IN ({','.join('?' * len(states))})"], list(states)
         if study_instance_uid:
             clauses.append("i.study_instance_uid = ?")
             params.append(study_instance_uid)
+        uids = [u for u in (study_instance_uids or []) if u]
+        if uids:
+            clauses.append(f"i.study_instance_uid IN ({','.join('?' * len(uids))})")
+            params += uids
         if destination:
             clauses.append("d.destination = ?")
             params.append(destination)
@@ -251,6 +255,62 @@ class Store:
                 params,
             )
             return cur.rowcount
+
+    def discard(self, *, study_instance_uids: Iterable[str] | None = None, destination: str | None = None,
+                states: tuple = ("pending", "held", "failed")) -> int:
+        """Stop sending: matching deliveries become done (outcome 'discarded'). The files are then removed by
+        the normal clean-up after the retention period, so a mistake can still be re-sent from the modality."""
+        clauses, params = [f"d.state IN ({','.join('?' * len(states))})"], list(states)
+        uids = [u for u in (study_instance_uids or []) if u]
+        if uids:
+            clauses.append(f"i.study_instance_uid IN ({','.join('?' * len(uids))})")
+            params += uids
+        if destination:
+            clauses.append("d.destination = ?")
+            params.append(destination)
+        now = time.time()
+        with self.transaction() as db:
+            cur = db.execute(
+                f"""UPDATE deliveries SET state = 'done', last_outcome = 'discarded', done_at = ?, updated_at = ?,
+                        last_error = 'Discarded on request'
+                    WHERE rowid IN (SELECT d.rowid FROM deliveries d JOIN instances i ON i.id = d.instance_id
+                                    WHERE {' AND '.join(clauses)})""",
+                [now, now, *params],
+            )
+            return cur.rowcount
+
+    def queue_summary(self, limit: int = 30) -> list[dict]:
+        """Studies with images not yet delivered (waiting, sending, held or failed), oldest first, per state:
+        who and what they are, how many images, the last error and when the next try is. Only rows still in
+        flight are read (ix_deliveries_open), so this stays cheap however much was sent before."""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT i.study_instance_uid, d.destination, d.state, COUNT(*) AS images,
+                          COALESCE(SUM(i.size), 0) AS bytes, MIN(i.received_at) AS first_received,
+                          MAX(i.received_at) AS last_received, MIN(d.next_attempt_at) AS next_attempt_at,
+                          MIN(d.first_held_at) AS held_since, MAX(d.attempts) AS attempts,
+                          MAX(d.last_error) AS last_error, MAX(i.patient_name) AS patient_name,
+                          MAX(i.patient_id) AS patient_id, MAX(i.accession_number) AS accession_number,
+                          MAX(i.modality) AS modality, MAX(i.study_description) AS study_description,
+                          MAX(i.study_date) AS study_date, MAX(i.calling_ae) AS calling_ae
+                   FROM deliveries d JOIN instances i ON i.id = d.instance_id
+                   WHERE d.state != 'done'
+                   GROUP BY i.study_instance_uid, d.destination, d.state
+                   ORDER BY first_received
+                   LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            state = item["state"]
+            if state == "held" or (state in ("pending", "sending") and item["held_since"]):
+                item["state"] = "held"  # waiting for the destination to accept it (e.g. no order yet)
+            elif state in ("pending", "sending"):
+                item["state"] = "waiting"
+            item["last_error"] = (item["last_error"] or "")[:300] or None
+            out.append(item)
+        return out
 
     # ── housekeeping ──────────────────────────────────────────────────────
 
