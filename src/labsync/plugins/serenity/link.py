@@ -147,6 +147,13 @@ class SerenityLink(Link):
     def remote_nodes(self, answer: dict[str, Any]) -> list[dict[str, Any]] | None:
         return allowed_modalities(answer)
 
+    def commands(self, answer: dict[str, Any]) -> list[dict[str, Any]]:
+        """Queue actions asked for on Serenity's Devices screen."""
+        cmds = answer.get("commands")
+        if not isinstance(cmds, list):
+            return []
+        return [c for c in cmds if isinstance(c, dict) and c.get("id") and c.get("action")][:20]
+
     def close(self) -> None:
         self.session.close()
 

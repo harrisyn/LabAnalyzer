@@ -70,6 +70,12 @@ class Link:
     def remote_nodes(self, answer: dict[str, Any]) -> list[dict[str, Any]] | None:
         return None
 
+    def commands(self, answer: dict[str, Any]) -> list[dict[str, Any]]:
+        """Actions the platform asks LabSync to take (for now imaging queue actions:
+        ``{"id", "action": "send_now" | "retry_failed" | "discard", "scope", "study_instance_uids"}``).
+        Each one's result goes back in the next report under ``command_results``."""
+        return []
+
     def close(self) -> None:
         pass
 

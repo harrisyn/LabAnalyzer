@@ -120,6 +120,10 @@ class Receiver:
         self._conn_lock = threading.Lock()  # separate from _lock: stopping aborts associations, which call back
         self._connected: dict[int, dict] = {}
         self._seen: dict[str, dict] = {}
+        # Callers turned away, per AE title: totals since start-up, and how many of them were already
+        # reported to a platform (refused_report / refused_reported).
+        self._refused: dict[str, dict] = {}
+        self._refused_sent: dict[str, int] = {}
 
     # ── who may send ──────────────────────────────────────────────────────
 
@@ -162,6 +166,7 @@ class Receiver:
                 reason, code = why, REJECT_CALLING_AE
         if reason:
             self.last_refused = f"{time.strftime('%H:%M:%S')} {calling}@{ip}: {reason}"
+            self._note_refused(calling, ip, reason)
             logger.warning("refused association from %s@%s: %s", calling, ip, reason)
             self.store.log_event("warning", f"Refused {calling} at {ip}: {reason}")
             # As pynetdicom does for its own rejections: send the A-ASSOCIATE-RJ,
@@ -244,6 +249,33 @@ class Receiver:
             if key not in self._seen and len(self._seen) >= 200:
                 self._seen.pop(min(self._seen, key=lambda k: self._seen[k]["last"]))
             self._seen[key] = {"ae_title": ae_title, "ip": ip, "last": now}
+
+    def _note_refused(self, calling: str, ip: str, reason: str) -> None:
+        key = (calling or "").strip().upper()[:16] or "(blank)"
+        with self._conn_lock:
+            if key not in self._refused and len(self._refused) >= 100:
+                self._refused.pop(min(self._refused, key=lambda k: self._refused[k]["last"]))
+            entry = self._refused.setdefault(key, {"ae_title": key, "count": 0})
+            entry.update(ip=ip, reason=reason, last=time.time())
+            entry["count"] += 1
+
+    def refused_report(self) -> list[dict]:
+        """Callers turned away since the last report a platform accepted, with how many times."""
+        with self._conn_lock:
+            out = []
+            for key, entry in self._refused.items():
+                new = entry["count"] - self._refused_sent.get(key, 0)
+                if new > 0:
+                    out.append({**entry, "count": new, "total": entry["count"]})
+            return out
+
+    def refused_reported(self, report: list[dict]) -> None:
+        """The platform accepted ``report``: don't count those again."""
+        with self._conn_lock:
+            for entry in report:
+                key = entry.get("ae_title")
+                if key in self._refused:
+                    self._refused_sent[key] = entry.get("total", self._refused[key]["count"])
 
     def _on_closed(self, event) -> None:
         with self._conn_lock:
