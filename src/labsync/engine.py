@@ -59,6 +59,9 @@ class Engine:
             imaging_home = Path(db.path).parent / "imaging"
         self.imaging_home = imaging_home
         self.imaging = None  # ImagingService, created when the imaging module is first switched on
+        # Platform commands carried out, reported with the next check-in, and their ids (never run twice)
+        self._command_results: list[dict[str, Any]] = []
+        self._done_command_ids: list[str] = []
         self.links: dict[str, plugins.Link] = {}
         self._link_keys: dict[str, str] = {}
         self._link_tasks: dict[str, asyncio.Task] = {}
@@ -324,26 +327,66 @@ class Engine:
             ],
             "outbox": self.db.outbox_stats(),
         }
-        report: dict[str, Any] = {"lab": lab}
+        report: dict[str, Any] = {"lab": lab, "capabilities": []}
+        if self._command_results:
+            report["command_results"] = list(self._command_results)
         if self.imaging_on:
             report["imaging"] = self.imaging.report()
+            report["capabilities"].append("queue_commands")
             # Kept at the top level too for platforms that read the imaging queue size from here
             report.update({k: report["imaging"][k] for k in ("queued", "held", "failed", "received_24h",
                                                               "listening", "listener_error")})
         return report
 
-    async def check_link(self, plugin_id: str) -> None:
+    async def check_link(self, plugin_id: str, _again: bool = False) -> None:
         """Check in with one plugin's platform now (status out, allowed imaging devices back)."""
         link = self.links.get(plugin_id)
         if link is None:
             return
         loop = asyncio.get_running_loop()
-        answer = await loop.run_in_executor(None, link.check, self.status_report())
+        report = self.status_report()
+        answer = await loop.run_in_executor(None, link.check, report)
+        if answer is not None:
+            # The platform has these now: don't send them again
+            sent = {r.get("id") for r in report.get("command_results") or []}
+            self._command_results = [r for r in self._command_results if r.get("id") not in sent]
+            if self.imaging is not None and isinstance(report.get("imaging"), dict):
+                self.imaging.receiver.refused_reported(report["imaging"].get("refused") or [])
         if answer is not None and self.imaging is not None:
             nodes = link.remote_nodes(answer)
             if nodes is not None:
                 await loop.run_in_executor(None, self.imaging.set_remote_nodes, plugin_id, nodes)
+        ran = await self._run_commands(link, answer) if answer is not None else 0
         self._publish("plugin", plugin_id)
+        if ran and not _again:
+            # Tell the platform straight away rather than at the next check-in
+            await self.check_link(plugin_id, _again=True)
+
+    async def _run_commands(self, link, answer) -> int:
+        """Carry out the platform's queue actions once each; results go out with the next report."""
+        try:
+            commands = link.commands(answer) or []
+        except Exception:
+            log.exception("could not read the platform's commands")
+            return 0
+        loop = asyncio.get_running_loop()
+        ran = 0
+        for cmd in commands:
+            cid = str(cmd.get("id"))
+            if cid in self._done_command_ids:
+                continue  # already done; the platform hasn't seen the result yet
+            if self.imaging_on and cmd.get("action") in self.imaging.QUEUE_ACTIONS:
+                result = await loop.run_in_executor(None, self.imaging.run_command, cmd)
+            else:
+                result = {"id": cid, "ok": False, "affected": 0,
+                          "error": "the imaging module is off on this computer" if not self.imaging_on
+                          else f"unknown action {cmd.get('action')!r}"}
+            self._command_results.append(result)
+            self._done_command_ids.append(cid)
+            ran += 1
+        del self._command_results[:-50]
+        del self._done_command_ids[:-200]
+        return ran
 
     async def check_links(self) -> None:
         for pid in list(self.links):

@@ -217,6 +217,46 @@ class ImagingService:
         self.forwarder.nudge()
         return n
 
+    # Queue actions a platform may ask for (generic: any plugin's platform, or a local tool)
+    QUEUE_ACTIONS = ("send_now", "retry_failed", "discard")
+    _SCOPE_STATES = {
+        "send_now": {"held": ("held",), "waiting": ("pending",), "failed": (), "all": ("held", "pending")},
+        "retry_failed": {"held": (), "waiting": (), "failed": ("failed",), "all": ("failed",)},
+        "discard": {"held": ("held",), "waiting": ("pending",), "failed": ("failed",),
+                    "all": ("pending", "held", "failed")},
+    }
+
+    def run_command(self, command: dict[str, Any]) -> dict[str, Any]:
+        """Carry out one queue action: {"id", "action": send_now | retry_failed | discard,
+        "scope": held | failed | waiting | all, "study_instance_uids": [...] (optional)}.
+        Returns {"id", "ok", "affected", "error"}."""
+        cid = str(command.get("id") or "")
+        action = command.get("action")
+        scope = command.get("scope") or "all"
+        uids = [str(u) for u in (command.get("study_instance_uids") or []) if u][:200]
+        states = self._SCOPE_STATES.get(action, {}).get(scope)
+        if states is None:
+            return {"id": cid, "ok": False, "affected": 0, "error": f"unknown action {action!r} or scope {scope!r}"}
+        try:
+            if not states:
+                n = 0
+            elif action == "discard":
+                n = self.store.discard(study_instance_uids=uids, states=states)
+            else:
+                n = self.store.retry(study_instance_uids=uids, states=states)
+                for w in self.forwarder.workers.values():
+                    w.paused_until = 0
+                self.forwarder.nudge()
+        except Exception as exc:  # report it rather than lose the command
+            log.exception("queue action %s failed", action)
+            return {"id": cid, "ok": False, "affected": 0, "error": f"{exc.__class__.__name__}: {exc}"[:300]}
+        words = {"send_now": "sent again now", "retry_failed": "put back in the queue", "discard": "discarded"}[action]
+        who = command.get("requested_by") or "the platform"
+        self.store.log_event("info", f"{n} image(s) {words} ({scope}), asked by {who}")
+        if self.on_change:
+            self.on_change()
+        return {"id": cid, "ok": True, "affected": n, "error": None}
+
     def report(self) -> dict[str, Any]:
         counts = self.store.counts()
         return {
@@ -231,6 +271,9 @@ class ImagingService:
             "disk_free_mb": int(shutil.disk_usage(self.home).free / (1024 * 1024)),
             "destinations": [{"id": d["id"], "name": d["name"], "paused_for": d["paused_for"],
                               "error": d["last_error"]} for d in self.forwarder.status()],
+            # Studies not yet delivered, oldest first, and callers turned away since the last report
+            "queue": self.store.queue_summary(30),
+            "refused": self.receiver.refused_report(),
         }
 
     def status(self) -> dict[str, Any]:

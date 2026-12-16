@@ -615,3 +615,80 @@ def test_a_third_party_plugin_adds_a_destination_type(monkeypatch):
     assert sender.dest["url"] == "https://acme.example/results"
     cfg["plugins"]["acme"]["enabled"] = False
     assert any("turn on the Acme LIS integration" in p for p in validate(cfg))
+
+
+# --------------------------------------------------------------------------- queue actions from the platform
+
+
+def test_queue_summary_lists_undelivered_studies_by_state(svc, serenity):
+    study = generate_uid()
+    send(port_of(svc), [make_dataset(accession="HOLD20", study_uid=study) for _ in range(3)])
+    send(port_of(svc), [make_dataset(accession="BAD20")])
+    assert wait_until(lambda: states(svc) == {"held": 3, "failed": 1})
+    summary = svc.store.queue_summary()
+    by_state = {s["state"]: s for s in summary}
+    assert by_state["held"]["images"] == 3 and by_state["held"]["accession_number"] == "HOLD20"
+    assert "No active order" in by_state["held"]["last_error"]
+    assert by_state["failed"]["images"] == 1
+    assert by_state["held"]["calling_ae"] == "US_ROOM1"
+    report = svc.report()
+    assert len(report["queue"]) == 2
+
+
+def test_run_command_sends_held_now_and_discards(svc, serenity):
+    configure(svc, hold_retry_days=7)
+    study21 = generate_uid()
+    send(port_of(svc), [make_dataset(accession="HOLD21", study_uid=study21) for _ in range(2)])
+    send(port_of(svc), [make_dataset(accession="HOLD22")])
+    assert wait_until(lambda: states(svc) == {"held": 3})
+    study22 = [s for s in svc.store.queue_summary() if s["accession_number"] == "HOLD22"][0]["study_instance_uid"]
+    gone = svc.run_command({"id": "c1", "action": "discard", "scope": "held", "study_instance_uids": [study22]})
+    assert gone == {"id": "c1", "ok": True, "affected": 1, "error": None}
+    # Held images wait up to an hour between tries: "send now" doesn't wait
+    with svc.store.transaction() as db:
+        db.execute("UPDATE deliveries SET next_attempt_at = ? WHERE state = 'held'", (time.time() + 3600,))
+    serenity.hold_release.add("HOLD21")
+    sent = svc.run_command({"id": "c2", "action": "send_now", "scope": "held"})
+    assert sent["ok"] and sent["affected"] == 2
+    assert wait_until(lambda: states(svc) == {"done": 3})
+    assert len(serenity.received) == 2  # the discarded one never went
+    bad = svc.run_command({"id": "c3", "action": "explode", "scope": "all"})
+    assert bad["ok"] is False and "unknown" in bad["error"]
+
+
+def test_refused_callers_are_reported_once(svc):
+    assert send(port_of(svc), [make_dataset()], calling="CT99") is None
+    assert send(port_of(svc), [make_dataset()], calling="CT99") is None
+    first = svc.report()["refused"]
+    assert first[0]["ae_title"] == "CT99" and first[0]["count"] == 2 and "not an allowed device" in first[0]["reason"]
+    svc.receiver.refused_reported(first)
+    assert svc.report()["refused"] == []
+    assert send(port_of(svc), [make_dataset()], calling="CT99") is None
+    assert svc.report()["refused"][0]["count"] == 1
+
+
+async def test_platform_queue_commands_run_once_and_results_go_back(tmp_path, serenity):
+    cfg = imaging_config(serenity)
+    cfg["plugins"]["serenity"]["heartbeat_seconds"] = 3600
+    engine = await _engine(tmp_path, cfg)
+    try:
+        port = cfg["imaging"]["port"]
+        assert await asyncio.to_thread(send, port, [make_dataset(accession="HOLD30")], "US_ROOM1") == [0]
+        assert await asyncio.to_thread(wait_until, lambda: states(engine.imaging) == {"held": 1})
+        serenity.hold_release.add("HOLD30")
+        with engine.imaging.store.transaction() as db:
+            db.execute("UPDATE deliveries SET next_attempt_at = ?", (time.time() + 3600,))
+        serenity.commands = [{"id": "q1", "action": "send_now", "scope": "all", "requested_by": "Ama"}]
+        await engine.check_link("serenity")
+        # Ran, and reported straight back in a second check-in
+        results = serenity.heartbeats[-1]["report"]["command_results"]
+        assert results == [{"id": "q1", "ok": True, "affected": 1, "error": None}]
+        assert "queue_commands" in serenity.heartbeats[-1]["report"]["capabilities"]
+        assert serenity.commands == []
+        assert await asyncio.to_thread(wait_until, lambda: states(engine.imaging) == {"done": 1})
+        # Sent once: the next report carries no results, and a repeated command is not run again
+        serenity.commands = [{"id": "q1", "action": "send_now", "scope": "all"}]
+        await engine.check_link("serenity")
+        assert "command_results" not in serenity.heartbeats[-1]["report"]
+    finally:
+        await engine.stop()
