@@ -8,6 +8,9 @@ receiver confirms them.
 
 It runs as a desktop app on Windows and macOS (and headless on any OS).
 
+Built by **Technote Consult**. Author: **Harrison Hammond**.
+Free for noncommercial use; see [License](#license).
+
 ![LabSync, light mode](docs/screenshot.png)
 
 ## What it does
@@ -353,3 +356,31 @@ and publishes them with `SHA256SUMS`. Docs-only merges and merges with `[skip ci
 For a bigger step, set `src/labsync/_version.py` to e.g. `3.1.0.0` in a PR. macOS signing and notarisation run when the `MACOS_*` / `APPLE_*` secrets are set.
 
 The 2.0 review and rewrite notes are in [docs/REVIEW.md](docs/REVIEW.md).
+
+## License
+
+Copyright (c) 2025-2026 Technote Consult. Author: Harrison Hammond.
+
+LabSync is **source-available** under the [PolyForm Noncommercial License 1.0.0](LICENSE.md).
+It is not an OSI "open source" license, because it does not allow commercial use without permission.
+In plain terms:
+
+- **You may** use, study, change and share LabSync for any noncommercial purpose: personal use,
+  research, teaching, and use by charities, schools, public research, public health or safety
+  organisations and government bodies.
+- **You must credit us**: anyone who passes on a copy of any part of LabSync, changed or not, must
+  include the license terms and the `Required Notice:` lines in [NOTICE](NOTICE).
+- **You may not**, without written consent from Technote Consult, use LabSync for a commercial
+  purpose, which includes embedding it or any part of it in another product or service that is sold,
+  licensed or run for profit.
+
+For commercial use, or if you are unsure whether your use counts as commercial, write to
+**hello@technoteconsult.com**.
+
+This summary is for convenience only; [LICENSE.md](LICENSE.md) is the binding text.
+
+### Contributing
+
+Contributions are welcome: open an issue or a pull request. By submitting a contribution you agree that
+it is licensed under the same terms as LabSync (PolyForm Noncommercial 1.0.0), and that Technote Consult
+may also license it, as part of LabSync, to commercial users who have its consent.

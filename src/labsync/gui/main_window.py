@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
-from .. import __version__, paths, plugins, simulation, sync_status, updater
+from .. import __version__, credits, paths, plugins, simulation, sync_status, updater
 from ..config import ConfigManager, delivery_notes, new_destination, new_device, validate
 from ..devices.catalog import find_profile
 from ..engine import Engine
@@ -1621,7 +1621,8 @@ class MainWindow:
     def about(self) -> None:
         messagebox.showinfo("About LabSync", f"LabSync {__version__}\n\nLaboratory instrument integration.\n"
                                              f"Data folder: {paths.data_home()}"
-                                             + ("\n\nSIMULATION MODE (test data only)" if self.simulating else ""),
+                                             + ("\n\nSIMULATION MODE (test data only)" if self.simulating else "")
+                                             + f"\n\n{credits.summary()}\n\n{credits.PROJECT_URL}",
                             parent=self.root)
 
     # ================================================================== simulation

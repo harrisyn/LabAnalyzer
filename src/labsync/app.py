@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import __version__, paths, simulation
+from . import __version__, credits, paths, simulation
 from .config import ConfigManager, validate
 from .instance import (
     LOCK_NAME,
@@ -198,7 +198,8 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))  # noqa: SIM115
     parser = argparse.ArgumentParser(prog="labsync", description="LabSync laboratory instrument integration")
-    parser.add_argument("--version", action="version", version=f"LabSync {__version__}")
+    parser.add_argument("--version", action="version", version=f"LabSync {__version__}. {credits.COPYRIGHT}. Author: {credits.AUTHOR}. "
+                        f"{credits.LICENSE}; commercial use needs consent ({credits.CONTACT}).")
     parser.add_argument("--home", help="data folder (overrides LABSYNC_HOME)")
     parser.add_argument("--config", help="path to config.json")
     parser.add_argument("--headless", action="store_true", help="run without the GUI")

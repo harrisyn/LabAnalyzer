@@ -13,6 +13,8 @@ sys.path.insert(0, str(SRC))
 from labsync._version import __version__  # noqa: E402
 
 datas = [(str(SRC / "labsync" / "resources"), "labsync/resources")]
+# The license terms and Required Notice lines travel with every copy (LICENSE.md, NOTICE).
+datas += [(str(ROOT / "LICENSE.md"), "."), (str(ROOT / "NOTICE"), ".")]
 datas += collect_data_files("sv_ttk")
 # Mozilla root list: fallback trust store for HTTPS when Windows lacks a root (see labsync/tls.py).
 datas += collect_data_files("certifi")
@@ -72,6 +74,7 @@ if sys.platform == "darwin":
             "CFBundleVersion": __version__,
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "11.0",
+            "NSHumanReadableCopyright": "Copyright (c) 2025-2026 Technote Consult. Author: Harrison Hammond.",
             "NSLocalNetworkUsageDescription": "LabSync listens for laboratory analyzers and imaging devices on the local network.",
         },
     )
