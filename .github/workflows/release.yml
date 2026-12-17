@@ -1,10 +1,10 @@
 name: Release
 
 # Every merge (push) to main builds and publishes the next release automatically.
-# The version is always a minor bump of the highest v* tag, with the patch reset:
-# v3.0.0.6 -> 3.1.0 -> 3.2.0 -> ... (packaging/next_version.py). A version is never
-# reused: the run stops if the tag already exists. To start a new major version,
-# set src/labsync/_version.py to e.g. "4.0.0" in a PR; it wins when it is higher.
+# The version always has four numbers and is the smallest step up from the highest
+# v* tag: v3.0.0.6 -> 3.0.0.7 -> 3.0.0.8 ... (packaging/next_version.py). A version is
+# never reused: the run stops if the tag already exists. For a bigger step, set
+# src/labsync/_version.py to e.g. "3.1.0.0" in a PR; it wins when it is higher.
 #
 # Changes that cannot change the app (docs, Markdown, the CI-only workflows) do not
 # release. Add [skip ci] to a merge commit message to skip the release for that merge.
@@ -32,7 +32,7 @@ on:
   workflow_dispatch:
 
 # One release at a time, in merge order. A run waits for the one before it to finish
-# (and tag), so two quick merges get 3.1.0 and 3.2.0, never the same number. If several
+# (and tag), so two quick merges get 3.0.0.7 and 3.0.0.8, never the same number. If several
 # merges queue up, GitHub keeps only the newest waiting run; it contains the others.
 # A running release is never cancelled midway.
 concurrency:
@@ -68,7 +68,7 @@ jobs:
             exit 0
           fi
           V=$(git tag --list 'v*' | python3 packaging/next_version.py src/labsync/_version.py)
-          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.0$ ]]; then echo "::error::bad version: $V"; exit 1; fi
+          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::bad version: $V"; exit 1; fi
           if git rev-parse -q --verify "refs/tags/v$V" >/dev/null; then
             echo "::error::Tag v$V already exists; refusing to reuse a version."
             exit 1
@@ -214,7 +214,15 @@ jobs:
         run: |
           # The tag may exist only when this is "Re-run failed jobs" adding the macOS
           # disk image to this run's own release, i.e. the tag is on this commit.
-          SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" --jq .object.sha 2>/dev/null || true)
+          # gh prints GitHub's error body on stdout too, so go by its exit code, and
+          # treat only a 404 (no such tag) as "free"; any other error stops the run.
+          if OUT=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" --jq .object.sha 2>&1); then
+            SHA="$OUT"; echo "Tag v$VERSION exists at $SHA"
+          elif grep -q "HTTP 404" <<<"$OUT"; then
+            SHA=""; echo "Tag v$VERSION is free"
+          else
+            echo "::error::could not check tag v$VERSION: $OUT"; exit 1
+          fi
           if [ -n "$SHA" ] && [ "$SHA" != "$GITHUB_SHA" ]; then
             echo "::error::v$VERSION is already released from another commit ($SHA); refusing to overwrite it."
             exit 1

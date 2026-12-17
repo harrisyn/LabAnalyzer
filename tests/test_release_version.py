@@ -15,43 +15,43 @@ _spec.loader.exec_module(nv)
 REAL_TAGS = ["v1.0", "v1.0.1", "v2.1.0.0", "v2.2.0", "v2.2.1.7", "v3.0.0.1", "v3.0.0.6"]
 
 
-def test_first_automatic_release_after_the_four_part_tags():
-    assert nv.next_version(REAL_TAGS, "3.0.0") == "3.1.0"
+def test_first_automatic_release_continues_the_four_part_tags():
+    assert nv.next_version(REAL_TAGS, "3.0.0.0") == "3.0.0.7"
 
 
 @pytest.mark.parametrize("tags, expected", [
-    (["v3.1.0"], "3.2.0"),
-    (["v3.1.0", "v3.2.0", "v3.10.0", "v3.9.0"], "3.11.0"),  # numeric, not text order
-    (["v3.4.2"], "3.5.0"),  # patch resets
-    ([], "0.1.0"),
+    (["v3.0.0.7"], "3.0.0.8"),
+    (["v3.0.0.8", "v3.0.0.9", "v3.0.0.10"], "3.0.0.11"),  # numeric, not text order
+    (["v3.1.0"], "3.1.0.1"),  # three-number tags count as .0
+    ([], "0.0.0.1"),
 ])
-def test_always_a_minor_bump(tags, expected):
+def test_always_the_smallest_bump_in_four_parts(tags, expected):
     assert nv.next_version(tags) == expected
 
 
 def test_ignores_tags_that_are_not_plain_versions():
-    assert nv.next_version(["v3.1.0", "v9.0.0-rc1", "nightly", "vx"], "0.0.0") == "3.2.0"
+    assert nv.next_version(["v3.0.0.7", "v9.0.0-rc1", "nightly", "vx"], "0.0.0") == "3.0.0.8"
 
 
-def test_version_file_starts_a_new_major_once():
-    assert nv.next_version(REAL_TAGS + ["v3.5.0"], "4.0.0") == "4.0.0"
-    assert nv.next_version(REAL_TAGS + ["v3.5.0", "v4.0.0"], "4.0.0") == "4.1.0"
+def test_version_file_takes_a_bigger_step_once():
+    assert nv.next_version(REAL_TAGS, "3.1.0.0") == "3.1.0.0"
+    assert nv.next_version(REAL_TAGS + ["v3.1.0.0"], "3.1.0.0") == "3.1.0.1"
 
 
 def test_stale_version_file_never_goes_backwards():
-    assert nv.next_version(["v3.5.0"], "3.2.0") == "3.6.0"
+    assert nv.next_version(["v3.0.0.9"], "3.0.0.0") == "3.0.0.10"
 
 
 def test_reads_the_version_file(tmp_path):
     f = tmp_path / "_version.py"
-    f.write_text('# note\n__version__ = "4.0.0"\n')
-    assert nv.file_version(f) == "4.0.0"
+    f.write_text('# note\n__version__ = "3.1.0.0"\n')
+    assert nv.file_version(f) == "3.1.0.0"
 
 
 @pytest.mark.parametrize("candidate, current, newer", [
-    ("v3.1.0", "3.0.0.6", True),   # new scheme is an update for old four-part installs
-    ("v3.2.0", "3.1.0", True),
-    ("v3.10.0", "3.9.0", True),
+    ("v3.0.0.7", "3.0.0.6", True),
+    ("v3.0.0.10", "3.0.0.9", True),
+    ("v3.1.0", "3.0.0.6", True),
     ("v3.1.0", "3.1.0", False),
     ("v3.1.0", "3.1.0.0", False),  # same version written two ways
     ("v3.0.0.6", "3.1.0", False),
