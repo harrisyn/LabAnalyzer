@@ -32,8 +32,9 @@ class UpdateInfo:
 
 
 def parse_version(v: str) -> tuple[int, ...]:
-    nums = re.findall(r"\d+", v.split("-")[0])
-    return tuple(int(n) for n in nums[:4]) or (0,)
+    """Version as four numbers, so 3.1.0 == 3.1.0.0 and 3.1.0 > 3.0.0.6 (old four-part tags)."""
+    nums = [int(n) for n in re.findall(r"\d+", v.split("-")[0])[:4]]
+    return tuple(nums + [0] * (4 - len(nums)))
 
 
 def is_newer(candidate: str, current: str = __version__) -> bool:

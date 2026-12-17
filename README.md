@@ -347,7 +347,9 @@ Code map:
 | `src/labsync/gui/` | Tkinter interface |
 | `packaging/`, `.github/workflows/` | PyInstaller spec, Windows installer, macOS DMG, CI and release |
 
-Releases: push a tag `vX.Y.Z`. The release workflow tests, builds both installers, and publishes them with
-`SHA256SUMS`. macOS signing and notarisation run when the `MACOS_*` / `APPLE_*` secrets are set.
+Releases are automatic: every merge to `main` that touches the app publishes the next minor version
+(3.1.0, 3.2.0, ...), worked out from the highest `v*` tag. The release workflow tests, builds both installers,
+and publishes them with `SHA256SUMS`. Docs-only merges and merges with `[skip ci]` in the message do not release.
+For a new major version, set `src/labsync/_version.py` to e.g. `4.0.0` in a PR. macOS signing and notarisation run when the `MACOS_*` / `APPLE_*` secrets are set.
 
 The 2.0 review and rewrite notes are in [docs/REVIEW.md](docs/REVIEW.md).
