@@ -1,28 +1,42 @@
 name: Release
 
-# Push a tag like v2.0.0 (or run manually with a version) to build the Windows
-# installer and the macOS disk image and publish them with a SHA256SUMS file.
-# The in-app updater refuses any download that is not listed in SHA256SUMS.
+# Every merge (push) to main builds and publishes the next release automatically.
+# The version is always a minor bump of the highest v* tag, with the patch reset:
+# v3.0.0.6 -> 3.1.0 -> 3.2.0 -> ... (packaging/next_version.py). A version is never
+# reused: the run stops if the tag already exists. To start a new major version,
+# set src/labsync/_version.py to e.g. "4.0.0" in a PR; it wins when it is higher.
+#
+# Changes that cannot change the app (docs, Markdown, the CI-only workflows) do not
+# release. Add [skip ci] to a merge commit message to skip the release for that merge.
+# There is no loop: the version is stamped only inside the build (nothing is pushed
+# back to main), and the tag this workflow creates with GITHUB_TOKEN starts no runs.
+#
+# "Run workflow" (manual) releases the current main the same way, unless that commit
+# already has a release, in which case it does nothing.
 #
 # Windows is required; macOS is best effort. GitHub's hosted macOS runners are
 # sometimes out of capacity ("job was not acquired by Runner"), so a macOS
 # failure must not hold back the Windows release. When that happens the run
 # still shows red, the release notes say the disk image is missing, and
 # "Re-run failed jobs" on the same run later builds macOS and adds it to the
-# same release.
+# same release (the version job is not re-run, so the version stays the same).
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "LICENSE"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/cancel-on-merge.yml"
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to build, e.g. 2.0.1"
-        required: true
 
-# One release build per version at a time. A second build of the same version
-# waits for the first to finish; a running release is never cancelled midway.
+# One release at a time, in merge order. A run waits for the one before it to finish
+# (and tag), so two quick merges get 3.1.0 and 3.2.0, never the same number. If several
+# merges queue up, GitHub keeps only the newest waiting run; it contains the others.
+# A running release is never cancelled midway.
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.version || github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 permissions:
@@ -33,15 +47,39 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - id: v
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then V="${{ github.event.inputs.version }}"; else V="${GITHUB_REF_NAME#v}"; fi
-          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]]; then echo "bad version: $V"; exit 1; fi
+          git fetch --force --tags origin
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases are built from main only (this run is on $GITHUB_REF_NAME)."
+            exit 1
+          fi
+          DONE=$(git tag --points-at "$GITHUB_SHA" --list 'v*' | head -n1)
+          if [ -n "$DONE" ]; then
+            echo "::notice::Commit ${GITHUB_SHA::7} is already released as $DONE; nothing to do."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          V=$(git tag --list 'v*' | python3 packaging/next_version.py src/labsync/_version.py)
+          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.0$ ]]; then echo "::error::bad version: $V"; exit 1; fi
+          if git rev-parse -q --verify "refs/tags/v$V" >/dev/null; then
+            echo "::error::Tag v$V already exists; refusing to reuse a version."
+            exit 1
+          fi
+          echo "Next release: $V (highest tag: $(git tag --list 'v*' --sort=-v:refname | head -n1))"
           echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "release=true" >> "$GITHUB_OUTPUT"
 
   test:
+    needs: version
+    if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,6 +121,7 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then CLI=dist/LabSync/labsync-cli.exe; else CLI=dist/LabSync.app/Contents/MacOS/labsync-cli; fi
           "$CLI" --version
+          "$CLI" --version | grep -F "$VERSION" || { echo "::error::the build does not report version $VERSION"; exit 1; }
           "$CLI" profiles > /dev/null
 
       # Authenticode signing, so Windows shows the publisher instead of "Unknown publisher".
@@ -162,12 +201,24 @@ jobs:
     needs: [version, test, build]
     # Publish whatever built, as long as the tests passed; the Windows installer is
     # checked below. `!cancelled()` still stops it when the whole run is cancelled.
-    if: ${{ !cancelled() && needs.version.result == 'success' && needs.test.result == 'success' }}
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.version.outputs.release == 'true' && needs.test.result == 'success' }}
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
+      - name: Version not taken
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          # The tag may exist only when this is "Re-run failed jobs" adding the macOS
+          # disk image to this run's own release, i.e. the tag is on this commit.
+          SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" --jq .object.sha 2>/dev/null || true)
+          if [ -n "$SHA" ] && [ "$SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::v$VERSION is already released from another commit ($SHA); refusing to overwrite it."
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
           path: out
@@ -195,8 +246,9 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.version.outputs.version }}
-          # Tag the commit that was built. Without this, a manual run tags the default branch.
+          # Tag the commit that was built.
           target_commitish: ${{ github.sha }}
+          make_latest: "true"
           name: LabSync ${{ needs.version.outputs.version }}
           body_path: notes.md
           generate_release_notes: true
