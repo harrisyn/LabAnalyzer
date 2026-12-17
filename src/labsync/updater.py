@@ -14,11 +14,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import __version__
+from . import __version__, tls
 
 log = logging.getLogger("labsync.updater")
 
 RELEASES_API = "https://api.github.com/repos/harrisyn/LabAnalyzer/releases/latest"
+RELEASES_PAGE = "https://github.com/harrisyn/LabAnalyzer/releases/latest"
 
 
 @dataclass
@@ -43,8 +44,16 @@ def is_newer(candidate: str, current: str = __version__) -> bool:
 def _get(url: str, timeout: float = 15) -> bytes:
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                "User-Agent": f"LabSync/{__version__}"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https URL
+    with tls.urlopen(req, timeout=timeout) as resp:
         return resp.read()
+
+
+def describe_error(exc: Exception) -> str:
+    """Plain words for the 'Could not check for updates' dialog."""
+    if isinstance(exc, tls.CertificateProblem):
+        return (f"Could not check for updates. {exc}\n\n"
+                f"You can also download the latest version from {RELEASES_PAGE}")
+    return f"Could not check for updates: {exc}"
 
 
 def _asset_suffix() -> str:
@@ -89,7 +98,7 @@ def download(info: UpdateInfo, folder: Path, progress: Callable[[int, int], None
     tmp = target.with_suffix(target.suffix + ".part")
     req = urllib.request.Request(info.asset_url, headers={"User-Agent": f"LabSync/{__version__}"})
     digest = hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as fh:  # noqa: S310
+    with tls.urlopen(req, timeout=60) as resp, open(tmp, "wb") as fh:
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
         while chunk := resp.read(256 * 1024):

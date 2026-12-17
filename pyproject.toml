@@ -29,6 +29,7 @@ dependencies = [
     "keyring>=24",
     "defusedxml>=0.7",
     "truststore>=0.9",
+    "certifi>=2024.2",
     "pillow>=10",
     "requests>=2.31",
     "pydicom>=2.4,<3",

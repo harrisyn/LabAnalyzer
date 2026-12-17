@@ -11,6 +11,7 @@ from typing import Any
 
 import requests
 
+from ... import tls
 from ...imaging.destinations import HOLD, REJECT, RETRY, MultipartStream, Outcome, Unreachable
 from .link import NAME, headers, is_configured, network_words
 
@@ -22,7 +23,7 @@ class SerenityDestination:
         self.config = imaging_config
         self.id = spec.get("id") or "serenity"
         self.name = spec.get("name") or NAME
-        self.session = requests.Session()
+        self.session = tls.use_os_trust(requests.Session())
 
     @property
     def configured(self) -> bool:

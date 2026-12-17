@@ -14,8 +14,11 @@ from labsync._version import __version__  # noqa: E402
 
 datas = [(str(SRC / "labsync" / "resources"), "labsync/resources")]
 datas += collect_data_files("sv_ttk")
+# Mozilla root list: fallback trust store for HTTPS when Windows lacks a root (see labsync/tls.py).
+datas += collect_data_files("certifi")
 
 hiddenimports = collect_submodules("keyring.backends") + ["labsync.tools.simulator"]
+hiddenimports += collect_submodules("truststore")  # imported lazily by labsync/tls.py
 # Imaging module (loaded lazily, so PyInstaller cannot see it): DICOM stack and its plugins
 hiddenimports += collect_submodules("labsync.imaging") + collect_submodules("labsync.plugins")
 hiddenimports += collect_submodules("pynetdicom") + collect_submodules("pydicom")
