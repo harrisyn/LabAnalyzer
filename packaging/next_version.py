@@ -1,14 +1,15 @@
 """Work out the version of the next automatic release.
 
-Every release is a minor bump of the highest release tag: v3.0.0.6 -> 3.1.0, v3.1.0 -> 3.2.0.
-The patch number always goes back to 0 and the result is always three numbers.
+Every release is the smallest possible bump: the fourth number of the highest release tag
+goes up by one (v3.0.0.6 -> 3.0.0.7 -> 3.0.0.8). The result is always four numbers; a
+three-number tag counts as having a 0 at the end (v3.1.0 -> 3.1.0.1).
 
 src/labsync/_version.py is a floor: when it holds a higher version than the bump would give
-(for example someone sets it to 4.0.0 for a major release), that version is used instead.
+(for example someone sets it to 3.1.0.0 or 4.0.0.0 for a bigger step), that version is used.
 
 Usage (from the release workflow):
     git tag --list 'v*' | python packaging/next_version.py src/labsync/_version.py
-prints the next version, e.g. ``3.1.0``. Tags that are not plain dotted numbers are ignored.
+prints the next version, e.g. ``3.0.0.7``. Tags that are not plain dotted numbers are ignored.
 Standard library only, so it runs before anything is installed.
 """
 
@@ -37,15 +38,15 @@ def file_version(path: Path) -> str:
 def next_version(tags: list[str], floor: str = "0.0.0") -> str:
     versions = [p for p in (parse(t) for t in tags) if p]
     if versions:
-        major, minor = max(versions)[:2]
-        bumped = (major, minor + 1, 0, 0)
+        a, b, c, d = max(versions)
+        bumped = (a, b, c, d + 1)
     else:
-        bumped = (0, 1, 0, 0)
+        bumped = (0, 0, 0, 1)
     floor_v = parse(floor) or (0, 0, 0, 0)
     if versions and floor_v <= max(versions):
         floor_v = (0, 0, 0, 0)  # the file is stale; never go back to an old number
     best = max(bumped, floor_v)
-    return ".".join(str(n) for n in best[:3])
+    return ".".join(str(n) for n in best)
 
 
 def main(argv: list[str]) -> int:
