@@ -19,7 +19,7 @@ from typing import Any
 
 import aiohttp
 
-from .. import __version__
+from .. import __version__, tls
 from ..models import Report
 from ..protocols.hl7 import message as hl7
 from . import formats
@@ -70,15 +70,7 @@ def _ssl_context(dest: dict[str, Any]) -> ssl.SSLContext | bool:
     """Verify TLS against the operating system trust store (hospital CAs work out of the box)."""
     if not dest.get("verify_tls", True):
         return False
-    try:
-        import truststore
-
-        ctx: ssl.SSLContext = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    except ImportError:  # pragma: no cover - truststore is a declared dependency
-        ctx = ssl.create_default_context()
-    if dest.get("ca_bundle"):
-        ctx.load_verify_locations(dest["ca_bundle"])
-    return ctx
+    return tls.os_context(dest.get("ca_bundle") or "")
 
 
 def _basic(user: str, password: str) -> str:

@@ -27,7 +27,7 @@ from typing import Any
 
 import requests
 
-from ... import __version__, paths
+from ... import __version__, paths, tls
 from ...outbound.formats import SIMULATION_HEADER
 from .. import Link
 
@@ -107,7 +107,7 @@ class SerenityLink(Link):
 
     def __init__(self, settings: dict[str, Any]):
         super().__init__(settings)
-        self.session = requests.Session()
+        self.session = tls.use_os_trust(requests.Session())
         self.interval_seconds = int(settings.get("heartbeat_seconds") or HEARTBEAT_SECONDS)
 
     def _fail(self, text: str) -> None:

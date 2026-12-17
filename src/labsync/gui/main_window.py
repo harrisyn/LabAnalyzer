@@ -1586,10 +1586,10 @@ class MainWindow:
             try:
                 info = updater.check()
             except Exception as exc:
-                err = str(exc)
+                log.warning("update check failed: %r", exc)
+                err = updater.describe_error(exc)
                 if not silent:
-                    self.root.after(0, lambda: messagebox.showerror("Updates", f"Could not check for updates: {err}",
-                                                                    parent=self.root))
+                    self.root.after(0, lambda: messagebox.showerror("Updates", err, parent=self.root))
                 return
             self.root.after(0, lambda: self._offer_update(info, silent))
 

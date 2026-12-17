@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 import requests
 
-from .. import __version__, paths
+from .. import __version__, paths, tls
 from ..outbound.formats import SIMULATION_HEADER
 
 logger = logging.getLogger(__name__)
@@ -226,7 +226,7 @@ class DicomWebDestination:
         self.spec = spec
         self.id = spec["id"]
         self.name = spec.get("name") or "DICOMweb server"
-        self.session = requests.Session()
+        self.session = tls.use_os_trust(requests.Session())
 
     @property
     def configured(self) -> bool:
