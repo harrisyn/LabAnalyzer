@@ -77,6 +77,7 @@ def default_imaging() -> dict[str, Any]:
         "destinations": [],
         "batch_max_instances": 10,
         "batch_max_bytes": 40 * 1024 * 1024,  # stays under the common 50 MB reverse-proxy upload limit
+        "parallel_sends": 3,  # requests in flight at once per HTTPS destination (C-STORE always 1)
         "request_timeout_seconds": 300,
         "hold_retry_days": 7,
         "retention_days": 7,  # delivered images are deleted after this; undelivered never

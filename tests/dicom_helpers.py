@@ -85,6 +85,12 @@ class FakeSerenity:
         self.lab_results: list[dict] = []
         self.hold_release: set = set()  # accession numbers whose order now exists
         self.headers: list[dict] = []  # every request's path and headers (lower-case names)
+        self.max_parts = 0  # > 0: answer 413 to an image request holding more images than this
+        self.delay = 0.0  # seconds each image request takes, like a server filing images
+        self.in_flight = 0
+        self.most_in_flight = 0  # image requests handled at the same time, at most
+        self.part_counts: list[int] = []  # images in each image request
+        self._count_lock = threading.Lock()
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -122,9 +128,25 @@ class FakeSerenity:
                         outer.lab_results.append({"key": key, "body": payload})
                     return self._reply(200, {"id": len(outer.lab_results), "accession_number": payload["patient"]["sample_id"]})
                 if self.path.endswith("/device-gateway/dicom/instances"):
-                    outer.requests += 1
+                    parts = split_multipart(body, self.headers["Content-Type"])
+                    with outer._count_lock:
+                        outer.requests += 1
+                        outer.part_counts.append(len(parts))
+                        outer.in_flight += 1
+                        outer.most_in_flight = max(outer.most_in_flight, outer.in_flight)
+                    try:
+                        if outer.max_parts and len(parts) > outer.max_parts:
+                            return self._reply(413, {"detail": "Request too large"})
+                        time.sleep(outer.delay)
+                        return self._store(parts)
+                    finally:
+                        with outer._count_lock:
+                            outer.in_flight -= 1
+                self._reply(404, {})
+
+            def _store(self, parts):
                     results = []
-                    for raw in split_multipart(body, self.headers["Content-Type"]):
+                    for raw in parts:
                         import io
 
                         try:
@@ -147,7 +169,6 @@ class FakeSerenity:
                     stored = sum(1 for r in results if r["outcome"] == "stored")
                     code = 200 if stored == len(results) else (202 if stored else 409)
                     return self._reply(code, {"stored": stored, "failed": len(results) - stored, "results": results})
-                self._reply(404, {})
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         self.thread = None

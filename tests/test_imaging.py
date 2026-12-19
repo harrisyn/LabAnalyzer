@@ -692,3 +692,72 @@ async def test_platform_queue_commands_run_once_and_results_go_back(tmp_path, se
         assert "command_results" not in serenity.heartbeats[-1]["report"]
     finally:
         await engine.stop()
+
+
+# --------------------------------------------------------------------------- upload speed
+
+
+def test_several_requests_are_in_flight_at_once(tmp_path, serenity):
+    serenity.delay = 0.4  # the server takes a while filing each batch
+    s = ImagingService(imaging_config(serenity, batch_max_instances=4), tmp_path / "imaging")
+    s.start()
+    try:
+        study = generate_uid()
+        datasets = [make_dataset(accession="OK1", study_uid=study) for _ in range(24)]
+        assert send(port_of(s), datasets) == [0] * 24
+        assert wait_until(lambda: states(s) == {"done": 24})
+        assert len(serenity.received) == 24  # each image once
+        assert serenity.most_in_flight >= 2
+        assert serenity.most_in_flight <= 3  # the default
+        assert s.forwarder.workers["serenity"].status()["parallel_sends"] == 3
+    finally:
+        s.stop()
+
+
+def test_parallel_sends_can_be_set_to_one(tmp_path, serenity):
+    serenity.delay = 0.2
+    s = ImagingService(imaging_config(serenity, batch_max_instances=2, parallel_sends=1), tmp_path / "imaging")
+    s.start()
+    try:
+        assert send(port_of(s), [make_dataset(accession="OK1", study_uid=generate_uid()) for _ in range(8)]) == [0] * 8
+        assert wait_until(lambda: states(s) == {"done": 8})
+        assert serenity.most_in_flight == 1
+    finally:
+        s.stop()
+
+
+def test_dicom_node_destinations_keep_one_association(tmp_path, serenity):
+    cfg = imaging_config(serenity)
+    node = {**new_imaging_destination("dicom"), "id": "pacs", "host": "127.0.0.1", "port": free_port(), "ae_title": "PACS"}
+    cfg["imaging"]["destinations"].append(node)
+    s = ImagingService(cfg, tmp_path / "imaging")
+    s.start()
+    try:
+        assert s.forwarder.workers["pacs"].senders == 1
+        assert s.forwarder.workers["serenity"].senders == 3
+    finally:
+        s.stop()
+
+
+def test_too_large_batches_are_halved_until_they_go_through(svc, serenity):
+    serenity.max_parts = 2  # e.g. a proxy upload limit that fits two images
+    study = generate_uid()
+    datasets = [make_dataset(accession="OK1", study_uid=study) for _ in range(10)]
+    assert send(port_of(svc), datasets) == [0] * 10
+    assert wait_until(lambda: states(svc) == {"done": 10})
+    assert {r["sop"] for r in serenity.received} == {str(d.SOPInstanceUID) for d in datasets}
+    assert max(serenity.part_counts[-3:]) <= 2
+    worker = svc.forwarder.workers["serenity"]
+    assert worker.batch_limit <= 2
+    with svc.store.connect() as db:
+        attempts = {r[0] for r in db.execute("SELECT attempts FROM deliveries")}
+        events = [r[0] for r in db.execute("SELECT message FROM events")]
+    assert attempts == {1}  # the refusals were not counted against the images
+    assert any("per request from now on" in e for e in events)
+
+
+def test_a_single_image_too_large_is_refused_not_retried_forever(svc, serenity):
+    serenity.max_parts = -1  # every request is too large, even one image
+    assert send(port_of(svc), [make_dataset(accession="OK1", study_uid=generate_uid()) for _ in range(3)]) == [0] * 3
+    assert wait_until(lambda: states(svc) == {"failed": 3})
+    assert serenity.part_counts[-1] == 1

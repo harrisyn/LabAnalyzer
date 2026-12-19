@@ -222,15 +222,22 @@ class Store:
                  state, now, state, held_since or now, instance_id, destination),
             )
 
-    def release_sending(self, destination: str, next_attempt_at: float, error: str) -> None:
+    def release_sending(self, destination: str, next_attempt_at: float, error: str,
+                        instance_ids: Iterable[int] | None = None) -> None:
         """Put claimed rows back (the destination could not be reached at all),
-        without counting an attempt against each image."""
+        without counting an attempt against each image. With ``instance_ids``
+        only those rows: other sends to the same destination may be in flight."""
+        sql = ("UPDATE deliveries SET state = CASE WHEN first_held_at IS NULL THEN 'pending' ELSE 'held' END, "
+               "next_attempt_at = ?, last_error = ?, updated_at = ? WHERE destination = ? AND state = 'sending'")
+        params: list = [next_attempt_at, error[:500], time.time(), destination]
+        ids = list(instance_ids) if instance_ids is not None else None
+        if ids is not None:
+            if not ids:
+                return
+            sql += f" AND instance_id IN ({','.join('?' * len(ids))})"
+            params += ids
         with self.transaction() as db:
-            db.execute(
-                "UPDATE deliveries SET state = CASE WHEN first_held_at IS NULL THEN 'pending' ELSE 'held' END, "
-                "next_attempt_at = ?, last_error = ?, updated_at = ? WHERE destination = ? AND state = 'sending'",
-                (next_attempt_at, error[:500], time.time(), destination),
-            )
+            db.execute(sql, params)
 
     def retry(self, *, study_instance_uid: str | None = None, destination: str | None = None,
               states: tuple = ("held", "failed", "pending"), study_instance_uids: Iterable[str] | None = None) -> int:
