@@ -6,14 +6,16 @@ DicomWebDestination  STOW-RS over HTTPS to any DICOMweb server, streamed
                      from disk as multipart/related.
 Plugins can add more (see ``labsync.plugins``).
 
-Every destination has ``id``, ``name``, ``configured`` and ``send(rows)``.
+Every destination has ``id``, ``name``, ``configured`` and ``send(rows)``,
+and may set ``parallel_sends = True`` when several sends can run at once.
 send() returns one outcome per instance:
   stored  delivered (or already there)
   hold    the destination is not ready for it yet (e.g. no matching order): try again later
   retry   temporary problem: try again soon
   reject  will never be accepted (not a readable DICOM file)
 and raises Unreachable when the destination could not be reached at all, so
-the forwarder pauses that destination instead of counting a failure per image.
+the forwarder pauses that destination instead of counting a failure per image,
+or TooLarge when a batch of images was refused as too large for one request.
 """
 
 import io
@@ -34,6 +36,11 @@ STORED, HOLD, RETRY, REJECT = "stored", "hold", "retry", "reject"
 
 class Unreachable(Exception):
     pass
+
+
+class TooLarge(Exception):
+    """The request was refused as too large (HTTP 413) while holding more than
+    one image: the forwarder sends smaller batches instead."""
 
 
 def describe_network_error(exc: Exception, name: str) -> str:
@@ -221,6 +228,10 @@ class DicomWebDestination:
     auth {method none|basic|bearer|api_key, ...}, verify_tls, ca_bundle, headers.
     """
 
+    # Separate HTTPS requests: several can be in flight at once. (C-STORE
+    # destinations keep one association; many PACS limit them.)
+    parallel_sends = True
+
     def __init__(self, config, spec: dict):
         self.config = config
         self.spec = spec
@@ -287,7 +298,7 @@ class DicomWebDestination:
             raise Unreachable(f"{self.name} refused the credentials ({r.status_code}). Check the destination's sign-in.")
         if r.status_code == 413:
             if len(rows) > 1:
-                return [Outcome(RETRY, "Too large for one request; sending separately")] * len(rows)
+                raise TooLarge(f"{self.name} refused {len(rows)} images in one request as too large (413)")
             return [Outcome(REJECT, f"{self.name} refused this file as too large (413)")]
         if r.status_code >= 500 or r.status_code in (408, 429):
             raise Unreachable(f"{self.name} is busy or unavailable ({r.status_code})")

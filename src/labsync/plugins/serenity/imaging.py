@@ -12,11 +12,14 @@ from typing import Any
 import requests
 
 from ... import tls
-from ...imaging.destinations import HOLD, REJECT, RETRY, MultipartStream, Outcome, Unreachable
+from ...imaging.destinations import HOLD, REJECT, RETRY, MultipartStream, Outcome, TooLarge, Unreachable
 from .link import NAME, headers, is_configured, network_words
 
 
 class SerenityDestination:
+    # Separate HTTPS requests: several can be in flight at once
+    parallel_sends = True
+
     def __init__(self, spec: dict[str, Any], settings: dict[str, Any], imaging_config):
         self.spec = spec
         self.settings = settings
@@ -50,9 +53,9 @@ class SerenityDestination:
         if r.status_code == 401:
             raise Unreachable(f"{NAME} did not accept the device key. Issue a new key under Devices in {NAME}.")
         if r.status_code == 413:
-            # Too big for one request: send them one at a time next round
+            # Too big for one request: the forwarder halves the batch and tries again
             if len(rows) > 1:
-                return [Outcome(RETRY, "Too large for one request; sending separately")] * len(rows)
+                raise TooLarge(f"{NAME} refused {len(rows)} images in one request as too large (413)")
             return [Outcome(REJECT, f"{NAME} refused this file as too large (413). Ask for a higher upload limit.")]
         if r.status_code in (200, 202, 409):
             try:
